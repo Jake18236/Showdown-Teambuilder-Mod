@@ -2,7 +2,7 @@
 // @name         Pokémon Showdown Teambuilder QOL
 // @author       jl
 // @namespace    https://github.com/Jake18236/showdown-teambuilder-mod
-// @version      22.9.1
+// @version      22.15.9
 // @description  Adds Teambuilder and damage calculator support for some OMs
 // @match        https://play.pokemonshowdown.com/*
 // @match        https://smogtours.psim.us/*
@@ -37,7 +37,7 @@
     const LOG = '[Teambuilder QOL]';
     // Multiple enabled copies must not register another observer/listener tree.
     if (window.__showdownTeambuilderQolRuntime) return;
-    window.__showdownTeambuilderQolRuntime = Object.freeze({version: '22.9.1'});
+    window.__showdownTeambuilderQolRuntime = Object.freeze({version: '22.15.9'});
 
     const IS_DAMAGE_CALC = location.hostname === 'calc.pokemonshowdown.com';
 
@@ -81,6 +81,8 @@
         CATEGORY_SWAP: 'categorySwap',
         CAMOMONS: 'camomons',
         BONUS_TYPE: 'bonusType',
+        THE_CARD_GAME: 'theCardGame',
+        TYPE_SPLIT: 'typeSplit',
         FORTEMONS: 'fortemons',
         SKETCHMONS: 'sketchmons',
         TYPEMONS: 'typemons',
@@ -416,6 +418,8 @@
         {id: MOD.REVELATIONMONS, formatKeywords: ['revelationmons'], label: 'Revelationmons', challengeRule: 'Revelationmons Mod'},
         {id: MOD.CATEGORY_SWAP, formatKeywords: ['categoryswap'], label: 'Category Swap', challengeRule: 'Category Swap Mod'},
         {id: MOD.NO_HOLDS_BARRED, label: 'No Holds Barred!'},
+        {id: MOD.THE_CARD_GAME, formatKeywords: ['thecardgame'], label: 'The Card Game'},
+        {id: MOD.TYPE_SPLIT, formatKeywords: ['typesplit'], label: 'Type Split'},
         {id: MOD.BONUS_TYPE, formatKeywords: ['bonustype'], label: 'Bonus Type', challengeRule: 'Bonus Type Mod', modifySpeciesPriority: 1},
         {id: MOD.TYPEMONS, providerKeywords: ['typemons'], label: 'Typemons'},
         {id: MOD.STABMONS, providerKeywords: ['stabmons', 'staaab'], label: 'STABmons', challengeRule: 'STABmons Move Legality'},
@@ -556,14 +560,40 @@
         return mods;
     }
 
+    // Shared inputs belong to one synchronous search/render, not to each row.
+    // Drop the entire context afterwards: format edits and server replies must
+    // be visible on the next search, and old search objects must not accumulate.
+    let searchPassContext = null;
+    function withSearchPass(fn) {
+        if (searchPassContext) return fn();
+        searchPassContext = {bans: new Map(), clauses: new WeakMap(), mods: new WeakMap(), activeMods: new Set(), inverse: new Map(), effectiveness: new Map()};
+        try { return fn(); } finally { searchPassContext = null; }
+    }
+    function patchSearchPassCache() {
+        const wrap = original => function (...args) {
+            return withSearchPass(() => original.apply(this, args));
+        };
+        const ui = window.BattleSearch?.prototype;
+        if (ui) for (const key of ['find', 'update', 'updateResults', 'updateScroll']) {
+            if (typeof ui[key] === 'function') patchMethod(ui, key, '__qolSearchPassCache', wrap);
+        }
+        for (const Search of [window.BattlePokemonSearch, window.BattleMoveSearch, window.BattleAbilitySearch, window.BattleItemSearch]) {
+            patchMethod(Search?.prototype, 'getResults', '__qolSearchPassCache', wrap);
+        }
+        return !!ui;
+    }
+
     let modsMemo = null;
 
     // Every ordered mod that applies to the team being edited. The array is shared (memoized):
     // never mutate it.
     function getActiveMods(room = getActiveTeambuilderRoom()) {
         const team = room?.curTeam;
-        isGodlyGiftFormat(room);
-        isTierShiftAAAFormat(room); // side effects: start the banlist fetches
+        if (!searchPassContext?.activeMods.has(team)) {
+            isGodlyGiftFormat(room);
+            isTierShiftAAAFormat(room); // side effects: start the banlist fetches
+            searchPassContext?.activeMods.add(team);
+        }
 
         const m = modsMemo;
         if (m && m.team === team && m.format === team?.format) return m.mods;
@@ -580,6 +610,11 @@
     // edited when the search belongs to its format, so the team's extras apply too.
     const searchFormatId = (f) => stripGen(fmtId(String(f || '').split('@@@')[0]));
     function modsForSearch(search) {
+        if (!search || !searchPassContext) return computeModsForSearch(search);
+        if (!searchPassContext.mods.has(search)) searchPassContext.mods.set(search, computeModsForSearch(search));
+        return searchPassContext.mods.get(search);
+    }
+    function computeModsForSearch(search) {
         if (search?.__qolProviderMods) return search.__qolProviderMods;
         const room = getActiveTeambuilderRoom();
         const team = room?.curTeam;
@@ -1094,14 +1129,22 @@
             return species?.exists ? {kind: 'species', id: species.id} : null;
         }
         const kinds = {ability: ['abilities', Dex.abilities], move: ['moves', Dex.moves], item: ['items', Dex.items]};
+        const lookup=(kind,database)=>{
+            const table=window[{abilities:'BattleAbilities',moves:'BattleMovedex',items:'BattleItems'}[kind]];
+            const id=toID(value),canonical=toID(window.BattleAliases?.[id]||value);
+            // Client Dex getters cache failed lookups in their global tables.
+            // Do not populate the ability table while classifying move bans.
+            if(table&&(!Object.hasOwn(table,canonical)||table[canonical]?.exists===false))return null;
+            const hit=database.get(value);return hit?.exists?hit:null;
+        };
         if (forced) {
             const entry = kinds[forced];
             if (!entry) return null;
-            const hit = entry[1].get(value);
+            const hit = lookup(entry[0],entry[1]);
             return hit?.exists ? {kind: entry[0], id: hit.id} : null;
         }
         for (const [kind, database] of Object.values(kinds)) {
-            const hit = database.get(value);
+            const hit = lookup(kind,database);
             if (hit?.exists) return {kind, id: hit.id};
         }
         return null;
@@ -1376,6 +1419,13 @@
     }
 
     function resolveClauseRules(bans, format) {
+        if (!searchPassContext) return computeClauseRules(bans, format);
+        let cache = searchPassContext.clauses.get(bans);
+        if (!cache) searchPassContext.clauses.set(bans, cache = new Map());
+        if (!cache.has(format)) cache.set(format, computeClauseRules(bans, format));
+        return cache.get(format);
+    }
+    function computeClauseRules(bans, format) {
         const effective = new Set();
         // /formathelp's ruleset supplies the named format's server-verified
         // rules, and @@@ tokens supply overrides for imported formats.
@@ -1429,6 +1479,11 @@
 
     // The format's bans with the team's custom rules applied; null until the base list has loaded.
     function getMergedBansForFormat(format, seen = new Set()) {
+        if (!searchPassContext || seen.size || battleCommandRoom?.__qolIgnoreBans) return computeMergedBansForFormat(format, seen);
+        if (!searchPassContext.bans.has(format)) searchPassContext.bans.set(format, computeMergedBansForFormat(format, seen));
+        return searchPassContext.bans.get(format);
+    }
+    function computeMergedBansForFormat(format, seen) {
         if(battleCommandRoom?.__qolIgnoreBans) return emptyBanSections();
         const baseId = fmtId(String(format || '').split('@@@')[0]);
         if (!baseId || seen.has(baseId)) return emptyBanSections();
@@ -1498,6 +1553,7 @@
         convergenceBans = parseBanSections(sections);
         BL.conv.loaded = true;
         overflowRuleCache.clear();
+        challengeEditorProfiles.clear();
         convergenceIndexCache.clear();
         convergenceMoveCache.clear();
         console.log(LOG, 'Loaded Convergence bans');
@@ -1527,6 +1583,7 @@
             if (/^gen\d+/.test(teamId) && stripGen(teamId) === id) id = teamId;
         }
         if (!id) return null;
+        if(['convmegamons','convergencemegamons','gen9convmegamons'].includes(id))return 'gen9convergencemegamons';
         return id;
     }
 
@@ -1547,7 +1604,9 @@
     const STANDARD_TIER_ORDER = [
         'ag', 'uber', 'ou', 'uubl', 'uu', 'rubl', 'ru', 'nubl', 'nu', 'publ', 'pu', 'zubl', 'zu', 'nfe', 'lc',
     ];
+    const NATIVE_FORMAT_RULE_FALLBACKS={"gen9convergencemegamons":{"Ruleset":["Standard OMs","!Obtainable Formes","!Obtainable Abilities","Convergence Legality","Sleep Moves Clause"],"Bans":["Arceus-Dark","Calyrex-Shadow","Cramorant-Gorging","Ditto","Manaphy","Ogerpon-Cornerstone-Tera","Ogerpon-Hearthflame-Tera","Ogerpon-Teal-Tera","Ogerpon-Wellspring-Tera","Smeargle","Ursaring","Zacian-Crowned","Arena Trap","Comatose","Moody","Pure Power","Shadow Tag","Baton Pass","Belly Drum","Last Respects","Population Bomb","Rising Voltage","Shell Smash","King’s Rock","Razor Fang"],"Unbans":["Abomasnow-Mega","Absol-Mega","Absol-Mega-Z","Aerodactyl-Mega","Aggron-Mega","Alakazam-Mega","Ampharos-Mega","Audino-Mega","Banette-Mega","Barbaracle-Mega","Baxcalibur-Mega","Beedrill-Mega","Blastoise-Mega","Blaziken-Mega","Camerupt-Mega","Chandelure-Mega","Charizard-Mega-X","Charizard-Mega-Y","Chesnaught-Mega","Chimecho-Mega","Clefable-Mega","Crabominable-Mega","Darkrai-Mega","Delphox-Mega","Diancie-Mega","Dragalge-Mega","Dragonite-Mega","Drampa-Mega","Eelektross-Mega","Emboar-Mega","Excadrill-Mega","Falinks-Mega","Feraligatr-Mega","Floette-Mega","Froslass-Mega","Gallade-Mega","Garchomp-Mega","Garchomp-Mega-Z","Gardevoir-Mega","Gengar-Mega","Glalie-Mega","Glimmora-Mega","Golisopod-Mega","Golurk-Mega","Greninja-Mega","Gyarados-Mega","Hawlucha-Mega","Heatran-Mega","Heracross-Mega","Houndoom-Mega","Kangaskhan-Mega","Latias-Mega","Latios-Mega","Lopunny-Mega","Lucario-Mega","Lucario-Mega-Z","Magearna-Mega","Magearna-Original-Mega","Malamar-Mega","Manectric-Mega","Mawile-Mega","Medicham-Mega","Meganium-Mega","Meowstic-F-Mega","Meowstic-M-Mega","Metagross-Mega","Pidgeot-Mega","Pinsir-Mega","Pyroar-Mega","Raichu-Mega-X","Raichu-Mega-Y","Sableye-Mega","Salamence-Mega","Sceptile-Mega","Scizor-Mega","Scolipede-Mega","Scovillain-Mega","Scrafty-Mega","Sharpedo-Mega","Slowbro-Mega","Skarmory-Mega","Staraptor-Mega","Starmie-Mega","Steelix-Mega","Swampert-Mega","Tatsugiri-Curly-Mega","Tatsugiri-Droopy-Mega","Tatsugiri-Stretchy-Mega","Tyranitar-Mega","Venusaur-Mega","Victreebel-Mega","Zeraora-Mega"]}};
     function inferredTierBans(id) {
+        if(NATIVE_FORMAT_RULE_FALLBACKS[id])return parseBanSections(NATIVE_FORMAT_RULE_FALLBACKS[id]);
         const bans = emptyBanSections();
         const genMatch = String(id).match(/^gen(\d+)/);
         if (!genMatch || /nationaldex|natdex/.test(id)) return bans;
@@ -1566,7 +1625,11 @@
             entry = {loaded: true, verified: false, silent: false, bans: inferredTierBans(id)};
             genericBanlists.set(id, entry);
         }
-        if (!entry.sentAt && !entry.verified && window.app?.send) {
+        // A request sent before the socket was ready must not disable bans
+        // for the rest of the page session. Retry at most three times.
+        const canRetry=!entry.sentAt||Date.now()-entry.sentAt>=SILENT_BANLIST_TIMEOUT;
+        if (canRetry && !entry.verified && (entry.attempts||0)<3 && window.app?.send) {
+            entry.attempts=(entry.attempts||0)+1;
             patchServerReceive();
             entry.sentAt = Date.now();
             entry.silent = true;
@@ -1600,29 +1663,32 @@
         entry.silent = false;
         genericBanlists.set(formatId, entry);
         overflowRuleCache.clear();
+        challengeEditorProfiles.clear();
         convergenceIndexCache.clear();
         convergenceMoveCache.clear();
         const room = getTeambuilderRoom();
         const engine = room?.search?.engine;
-        for (const search of [engine?.typedSearch, engine?.moveSearch, engine?.abilitySearch]) {
+        const activeFormat=room?.curTeam?.format||'',activeId=genericBanFormatId(activeFormat);
+        const dependencies=[...(genericBanlists.get(activeId)?.bans?.ruleset||[]),...formatRuleTokens(activeFormat).filter(op=>op.kind==='rule').map(op=>op.name)];
+        const affectsActive=activeId===formatId||dependencies.some(rule=>fmtId(rule)===formatId);
+        if(affectsActive)for (const search of [engine?.typedSearch, engine?.moveSearch, engine?.abilitySearch]) {
             if (search) clearSearchCache(search);
         }
-        if (engine) {
+        if (engine&&affectsActive) {
             refreshSearch(room, {clearBase: true});
             // The classic search widget needs find() to rebuild its visible
             // rows when the named format's rules arrive during a Pokémon query.
             if (room.curChartName === 'pokemon' && engine.typedSearch?.searchType === 'pokemon' &&
-                genericBanFormatId(room.curTeam?.format) === formatId &&
-                isConvergenceMegamons(room.curTeam?.format)) {
+                affectsActive) {
                 try {
                     const query = engine.query ? room.$?.('input[name=pokemon]')?.val?.() ?? engine.query : '';
-                    room.search.find?.(query);
+                    engine.query=undefined;room.search.find?.(query);
                 } catch (error) {
-                    console.warn(LOG, 'Could not refresh Megamons search:', error);
+                    console.warn(LOG, 'Could not refresh Pokémon search:', error);
                 }
             }
         }
-        if (room?.curSet && getActiveMods(room).includes(MOD.GODLY_GIFT)) {
+        if (affectsActive && room?.curSet && getActiveMods(room).includes(MOD.GODLY_GIFT)) {
             try { room.updateStatForm?.(); room.updateStatGraph?.(); } catch (e) { /* not on screen */ }
         }
         return true;
@@ -1665,13 +1731,7 @@
         const normFmt = (id) => id.replace(/natdex/g, 'nationaldex');
         const titleId = normFmt(fmtId(title));
         let formatId = titleId ? waiting.find(([id]) => normFmt(id) === titleId)?.[0] : null;
-        if (!formatId && waiting.length === 1 && titleId) {
-            // Some formats use aliases, but same-generation alone is NOT a
-            // match (it could be another user's manual /tier command).
-            const [id] = waiting[0];
-            const registeredName = fmtId(window.BattleFormats?.[id]?.name);
-            if (registeredName && normFmt(registeredName) === titleId) formatId = id;
-        }
+        if(!formatId&&titleId)formatId=waiting.find(([id])=>{const name=fmtId(window.BattleFormats?.[id]?.name);return name&&normFmt(name)===titleId;})?.[0];
         if (!formatId && waiting.length === 1 && !titleId && /<table\b/i.test(html)) {
             // /formathelp may reply with a table when its search finds many
             // matches, rather than a single format's <h2> heading.
@@ -1683,7 +1743,9 @@
     // First native ability (any slot) of `sp` that the format bans, else null.
     function nativeBannedAbility(bans, sp) {
         if ((!bans?.abilities?.size&&!bans?.tags?.has('allabilities')) || !sp?.abilities) return null;
-        for (const name of Object.values(sp.abilities)) {
+        if(sp.abilities.S&&!categoryBanned(bans,'abilities',toID(sp.abilities.S)))return null;
+        for (const [slot,name] of Object.entries(sp.abilities)) {
+            if(slot==='S'||slot==='H'&&sp.unreleasedHidden)continue;
             const id = toID(name);
             if (id && categoryBanned(bans,'abilities',id)) return name;
         }
@@ -1693,7 +1755,8 @@
     // First banned ability combination ("Regenerator + Wimp Out") among a Pokémon's native abilities.
     function nativeBannedCombo(bans, sp) {
         if (!bans?.abilityCombos?.size || !sp?.abilities) return null;
-        const ids = new Set(Object.values(sp.abilities).map((n) => toID(n)).filter(Boolean));
+        if(sp.abilities.S&&!categoryBanned(bans,'abilities',toID(sp.abilities.S)))return null;
+        const ids = new Set(Object.entries(sp.abilities).filter(([slot])=>slot!=='S'&&(slot!=='H'||!sp.unreleasedHidden)).map(([,n]) => toID(n)).filter(Boolean));
         for (const combo of bans.abilityCombos) {
             if (combo.split('+').every((id) => ids.has(id))) {
                 return combo.split('+').map((id) => Dex.abilities.get(id)?.name || id).join(' + ');
@@ -1769,12 +1832,12 @@
         const sides = [...new Set(b.sides || [b.p1, b.p2, b.p3, b.p4])].filter(s => s?.name);
         const name = fmtId(smogonPageQuery(target));
         if (name) {
-            const side = sides.find(s => fmtId(s.name) === name || s.id === name);
+            const side = sides.find(s => fmtId(s.name) === name || s.sideid === name || s.id === name);
             if (!side) throw new Error('That player is not in this battle.');
             return [side];
         }
         const mine = (localBattleSession?.roomids?.includes(room.id)?(localBattleSession.localPlayerSide||'p1'):room.request?.side?.id) || sides.find(s => fmtId(s.name) === fmtId(window.app?.user?.get?.('name')))?.id;
-        const own = sides.find(s => s.id === mine);
+        const own = sides.find(s => (s.sideid || s.id) === mine);
         let candidates = own ? sides.filter(s => s !== own && (!own.ally || s !== own.ally)) : [];
         if (!candidates.length && b.farSide?.name) candidates = [b.farSide];
         if (!candidates.length) throw new Error('No opponent is available yet. Specify a player name.');
@@ -1830,6 +1893,31 @@
         try { return fn(); } finally { battleCommandRoom = prior; }
     }
     function battleModBadge(mods) { return ''; }
+    function battleStealSets(room, side, sideId, dex, format) {
+        // Use the original published sheet, not mutable battle state (Trick,
+        // Transform, consumed items, and unrevealed party members).
+        const lines = room.battle.stepQueue || [];
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const match = /^\|showteam\|(p[1-4])\|(.+)$/.exec(lines[i]);
+            if (match?.[1] !== sideId || !window.Storage?.unpackTeam) continue;
+            const sheet = window.Storage.unpackTeam(match[2]);
+            if (sheet?.length) return sheet;
+        }
+        const requestSide = room.request?.side;
+        const privateTeam = requestSide?.id === sideId && requestSide.pokemon?.length ? requestSide.pokemon : room.battle.myPokemon;
+        // myPokemon belongs to the participant, even when the public viewpoint
+        // is flipped. Check its identifiers before using any private data.
+        if (privateTeam?.length && privateTeam.every(p => String(p.ident || '').startsWith(sideId + ':'))) {
+            return privateTeam.map(p => {
+                const known = {...p, name: p.name || String(p.ident).slice(4)};
+                room.battle.parseDetails?.(known.name, p.ident, p.details, known);
+                const set = battleKnownSet(known, dex, format);
+                if (set) set.moves = (p.moves || []).map(name => dex.moves.get(name)).filter(move => move.exists).map(move => move.name);
+                return set;
+            }).filter(Boolean);
+        }
+        return side.pokemon.map(p => battleKnownSet(p, dex, format)).filter(Boolean);
+    }
     async function stealBattleTeam(room, target) {
         const local=isLocalBattleRoom(room.id)&&localBattleSession?.roomids.includes(room.id)?localBattleSession:null;
         if(local)await local.serial;
@@ -1837,28 +1925,31 @@
         const format = await battleFormat(room);
         const dex = room.battle.dex || window.Dex;
         const sideId=side.sideid||(side===room.battle.p1?'p1':side===room.battle.p2?'p2':side.id);
-        const sets = local ? local.sandbox.sides.find(team=>team.id===sideId).pokemon.map(p=>JSON.parse(JSON.stringify(p.set))) : side.pokemon.map(p => battleKnownSet(p, dex, format)).filter(Boolean);
+        const sets = local ? local.sandbox.sides.find(team=>team.id===sideId).pokemon.map(p=>JSON.parse(JSON.stringify(p.set))) : battleStealSets(room, side, sideId, dex, format);
         if (!sets.length) throw new Error('No Pokémon have been revealed for that player yet.');
         const storage = window.Storage;
         if (!storage?.packTeam || !Array.isArray(storage.teams)) throw new Error('The teambuilder is not ready yet.');
         const key = side.id;
         const stolen = room.__qolStolenTeams || (room.__qolStolenTeams = new Map());
         let team = stolen.get(key);
-        const existing = team && storage.teams.includes(team);
+        const previousIndex = team ? storage.teams.indexOf(team) : -1;
+        const existing = previousIndex >= 0;
         const next = {name: side.name, format, gen: room.battle.gen || 9, folder: '', team: storage.packTeam(sets), iconCache: ''};
         const previous = existing ? {...team} : null;
-        if (existing) Object.assign(team, next);
-        else { team = next; storage.teams.push(team); }
+        if (existing) { Object.assign(team, next); storage.teams.splice(previousIndex, 1); }
+        else team = next;
+        storage.teams.unshift(team);
         try { storage.saveTeam ? storage.saveTeam(team) : storage.saveTeams(); }
         catch (e) {
-            if (existing) Object.assign(team, previous);
-            else storage.teams.splice(storage.teams.indexOf(team), 1);
+            storage.teams.splice(storage.teams.indexOf(team), 1);
+            if (existing) { Object.assign(team, previous); storage.teams.splice(previousIndex, 0, team); }
             throw e;
         }
         stolen.set(key, team);
         window.app.user?.trigger?.('saveteams');
         const builder = getTeambuilderRoom();
-        if (builder && !builder.curTeam) builder.update?.();
+        if (builder?.curTeam) builder.curTeamLoc = storage.teams.indexOf(builder.curTeam);
+        else builder?.update?.();
         room.add('|raw|Created team ' + smogonPageEsc(side.name) + '.');
     }
     function uncachedBattleMovePool(ctx) {
@@ -2006,20 +2097,24 @@
             results.join('<br />') + '<br /><small>Movepool membership; use team validation to check the complete set.</small>');
     }
     async function runBattleWeakness(room, cmd, argument, send) {
-        if (argument.includes(',')) { send('/' + cmd + ' ' + argument); return; }
-        const format = await battleFormat(room);
-        const dex = room.battle.dex || window.Dex;
-        const targets = argument ? [{species: argument}] : battleTargetSides(room, '', true)
-            .flatMap(s => s.active || []).filter(Boolean).map(p => ({species: p.speciesForme, pokemon: p}));
-        if (!targets.length) throw new Error('No opposing Pokémon are active yet.');
-        for (const target of targets) {
-            const species = dex.species.get(target.species);
-            if (!species.exists) { send('/' + cmd + ' ' + target.species); continue; }
-            const ctx = battleCommandContext(room, format, null, species.name);
-            const types = withBattleCommandContext(ctx, () => modifiedTypes(ctx.mods, dex, ctx.set)) || species.types;
-            showSmogonPageReply(room, smogonPageEsc(species.name) + ' — ' + types.map(smogonPageEsc).join('/') + battleModBadge(ctx.mods));
-            send('/' + cmd + ' ' + types.join(', '));
+        const format=room.__qolFullFormat||await battleFormat(room),dex=room.battle.dex||window.Dex;
+        const species=resolveBattleSpecies(dex,argument),ctx=battleCommandContext(room,format,null,species.name);
+        const types=modifiedTypes(ctx.mods,dex,ctx.set)||species.types,tcg=ctx.mods.includes(MOD.THE_CARD_GAME),chart=typeChartForMods(dex,ctx.mods);
+        const inverse=fmtHas(format,'inverse')||formatRuleTokens(format).some(op=>op.kind==='rule'&&op.id==='inversemod');
+        const groups=new Map();
+        for(const attack of Object.keys(chart||{})){
+            let multiplier=1;
+            for(const rawType of types){
+                const type=tcg?cardGameType(rawType):rawType,name=capitalize(attack);
+                let code=chart[toID(type)]?.damageTaken?.[name]??0;
+                if(tcg&&inverse&&type==='Normal'&&name==='Fighting')code=1;
+                const factor=code===1?2:code===2?.5:code===3?0:1;multiplier*=inverse?(factor===0?2:1/factor):factor;
+            }
+            if((cmd==='resist'&&multiplier>=1)||(cmd!=='resist'&&multiplier===1))continue;
+            if(!groups.has(multiplier))groups.set(multiplier,[]);groups.get(multiplier).push(capitalize(attack));
         }
+        const text=[...groups].sort((a,b)=>b[0]-a[0]).map(([factor,names])=>factor+'×: '+names.join(', ')).join('<br />');
+        room.add('|raw|<div class="infobox"><strong>'+smogonPageEsc(species.name)+' ('+types.map(smogonPageEsc).join('/')+')</strong><br />'+text+'</div>');
     }
     function dataPreviewEnabled() {
         try { return JSON.parse(localStorage.getItem('qol-data-preview') || 'false') === true; } catch (e) { return false; }
@@ -2125,9 +2220,33 @@
             room.__qolBattlePrimed = true;
             battleFormat(room).then(format => {
                 warmBattleFormat(room,format);
+                if (dataPreviewEnabled()) updateBattleDataPreview(room);
             }).catch(error => { console.warn(LOG, 'Battle format preload failed', error); });
         }
     }
+    // Format data stays separate from temporary battle state, but team-dependent
+    // rules still need the original roster and the receiver's actual slot.
+    function battleDataPreviewContext(room, format, pokemon) {
+        const speciesName = String(pokemon.details || pokemon.speciesForme).split(',')[0];
+        const ctx = battleCommandContext(room, format, null, speciesName);
+        ctx.pokemon = pokemon;
+        if (ctx.mods.some(mod => [MOD.CROSS_EVOLUTION, MOD.FRANTIC_FUSIONS, MOD.INHERITANCE].includes(mod))) {
+            ctx.set.name = pokemon.name || '';
+        }
+        const members = pokemon.side?.pokemon;
+        const index = members?.indexOf(pokemon) ?? -1;
+        if (index >= 0) {
+            // Unknown entries must keep their positions; filtering them out
+            // would give later receivers the wrong donated stat.
+            ctx.room.curSetList = members.map(member => member && battleKnownSet(member, ctx.dex, format) || {species: ''});
+            if (ctx.mods.includes(MOD.GODLY_GIFT)) {
+                ctx.room.__qolDataPreviewGod = findGodSet(ctx.room) || ctx.room.curSetList[0];
+            }
+            ctx.room.curSetList[index] = ctx.set;
+        }
+        return ctx;
+    }
+
     function dataPreviewSpecies(ctx, pokemon) {
         if (ctx.commandSpecies) return ctx.commandSpecies;
         const species = ctx.dex.species.get(ctx.set.species);
@@ -2139,15 +2258,15 @@
         if (stoneAbility) abilities = {0: stoneAbility};
         const visible = null; // Data Preview is format data; Tera and live type changes do not alter it.
         const actualTypes = Array.isArray(visible?.[0]) ? [...new Set([...visible[0], ...(visible[1] ? [visible[1]] : [])])] : types;
-        return {...species, baseStats, types: actualTypes, abilities, bst: sumStats(baseStats)};
+        return {...species,...modifiedDimensions(ctx.mods,ctx.dex,ctx.set),baseStats,types:actualTypes,abilities,bst:sumStats(baseStats)};
     }
-    function renderDataPreviewCard(ctx, pokemon) {
+    function renderDataPreviewCard(ctx, pokemon, {compact = false} = {}) {
         const sp = dataPreviewSpecies(ctx, pokemon);
         const esc = smogonPageEsc;
         let html = '<li class="result"><span class="col numcol">' + 'Mod' + '</span> ' +
             `<span class="col iconcol"><psicon pokemon="${esc(sp.id)}"/></span> ` +
             `<span class="col pokemonnamecol" style="white-space:nowrap"><a href="https://dex.pokemonshowdown.com/pokemon/${esc(sp.id)}" target="_blank">${esc(sp.name)}</a></span> ` +
-            '<span class="col typecol">' + sp.types.map(type => `<img src="https://play.pokemonshowdown.com/sprites/types/${encodeURIComponent(type)}.png" alt="${esc(type)}" height="14" width="32">`).join('') + '</span> ';
+            '<span class="col typecol" style="width:'+Math.max(68,sp.types.length*34)+'px;white-space:nowrap">' + sp.types.map(type => `<img src="https://play.pokemonshowdown.com/sprites/types/${encodeURIComponent(type)}.png" alt="${esc(type)}" height="14" width="32">`).join('') + '</span> ';
         if (ctx.dex.gen >= 3) {
             const a = sp.abilities || {};
             html += '<span style="float:left;min-height:26px">';
@@ -2162,8 +2281,14 @@
             html += `<span class="col statcol"><em>${labels[stat]}</em><br />${sp.baseStats[stat]}</span> `;
         }
         html += `<span class="col bstcol"><em>BST<br />${sp.bst}</em></span> </span></li>`;
-        return `<div class="message"><ul class="utilichart">${html}<li style="clear:both"></li></ul></div>` +
-            '';
+        if(compact)return `<div class="message"><ul class="utilichart">${html}<li style="clear:both"></li></ul></div>`;
+        const kg=Number(sp.weightkg??Number(sp.weighthg||0)/10),bp=kg<10?20:kg<25?40:kg<50?60:kg<100?80:kg<200?100:120;
+        const details=[`Dex#: ${esc(sp.num)}`,`Generation: ${esc(sp.gen)}`,`Height: ${esc(sp.heightm)} m`,`Weight: <strong>${esc(kg)} kg</strong> (${bp} BP)`,`Color: ${esc(sp.color||'Unknown')}`,`Egg Groups: ${esc((sp.eggGroups||[]).join(', ')||'Unknown')}`];
+        const ratio=sp.genderRatio||window.BattlePokedex?.[sp.id]?.genderRatio||{M:.5,F:.5};
+        details.push('Gender: '+(sp.gender==='N'?'Genderless':sp.gender==='M'?'Male':sp.gender==='F'?'Female':ratio?`Male: ${ratio.M*100}%, Female: ${ratio.F*100}%`:'Unknown'));
+        if(sp.prevo)details.push('Pre-Evolution: '+esc(ctx.dex.species.get(sp.prevo).name));
+        details.push(sp.evos?.length?'Evolutions: '+sp.evos.map(id=>esc(ctx.dex.species.get(id).name)).join(', '):'Does Not Evolve');
+        return `<div class="message"><ul class="utilichart">${html}<li style="clear:both"></li></ul><p class="qol-dt-details">${details.join(' | ')}</p></div>`;
     }
     function previewRoomForBattle(battle) {
         return Object.values(window.app?.rooms || {}).find(room => room.battle === battle);
@@ -2177,16 +2302,14 @@
         for (const side of sides) for (const pokemon of (all ? side.pokemon : side.active) || []) {
             if (!pokemon?.speciesForme || !pokemon.details) continue;
             try {
-                const speciesName=String(pokemon.details||pokemon.speciesForme).split(',')[0];
-                const ctx = battleCommandContext(room, format, null, speciesName);
-                if(ctx.mods.some(m=>[MOD.CROSS_EVOLUTION,MOD.FRANTIC_FUSIONS,MOD.INHERITANCE].includes(m)))ctx.set.name=pokemon.name||'';
+                const ctx = battleDataPreviewContext(room, format, pokemon);
                 const sp = dataPreviewSpecies(ctx, pokemon);
                 if (!sp.exists) continue;
                 const signature = JSON.stringify([format, sp.id, sp.baseStats, sp.types, sp.abilities]);
                 if (!force && state.get(pokemon) === signature) continue;
                 state.set(pokemon, signature);
-                if (typeof battle.log === 'function') battle.log(['raw', renderDataPreviewCard(ctx, pokemon)]);
-                else room.add('|raw|' + renderDataPreviewCard(ctx, pokemon));
+                if (typeof battle.log === 'function') battle.log(['raw', renderDataPreviewCard(ctx, pokemon, {compact:true})]);
+                else room.add('|raw|' + renderDataPreviewCard(ctx, pokemon, {compact:true}));
             } catch (error) { console.warn(LOG, 'Data preview failed', error); }
         }
     }
@@ -2229,11 +2352,8 @@
         const cards = [];
         for (const side of battleTargetSides(room, '', true)) for (const pokemon of side.pokemon || []) {
             if (!pokemon?.speciesForme || !pokemon.details) continue;
-            const speciesName = String(pokemon.details || pokemon.speciesForme).split(',')[0];
-            // Match the existing format-modified /dt lookup. Do not turn on
-            // continuous switch-in previews or use temporary combat effects.
-            const ctx = battleCommandContext(contextRoom, format, null, speciesName);
-            if (dataPreviewSpecies(ctx, pokemon).exists) cards.push(renderDataPreviewCard(ctx, pokemon));
+            const ctx = battleDataPreviewContext(contextRoom, format, pokemon);
+            if (dataPreviewSpecies(ctx, pokemon).exists) cards.push(renderDataPreviewCard(ctx, pokemon, {compact:true}));
         }
         if (!cards.length) throw new Error('No revealed Pokémon are available to preview yet.');
         writeCommandDataPreview(room, cards, generation);
@@ -2315,7 +2435,7 @@
             // BnB to the base and then add a stone delta to already doubled stats.
             const raw=ctx.dex.species.get(name),baseStats=withBattleCommandContext(ctx,()=>computeModsBaseStats(ctx.mods,ctx))||raw.baseStats;
             const types=withBattleCommandContext(ctx,()=>modifiedTypes(ctx.mods,ctx.dex,ctx.set))||raw.types;
-            ctx.commandSpecies={...raw,baseStats,types,abilities:lookup.forme.formeSpecies.abilities,bst:sumStats(baseStats)};
+            ctx.commandSpecies={...raw,...modifiedDimensions(ctx.mods,ctx.dex,ctx.set),baseStats,types,abilities:lookup.forme.formeSpecies.abilities,bst:sumStats(baseStats)};
         }
         return {ctx, species: dataPreviewSpecies(ctx, pokemon)};
     }
@@ -2693,23 +2813,28 @@
             if(parts.length!==2) throw new Error('Use /eff attacking type or move, defending Pokémon or type.');
             const dex=room.battle.dex||window.Dex;
             const move=dex.moves.get(parts[0]);
-            const attack=move.exists?move.type:Object.keys(window.BattleTypeChart||{}).find(t=>fmtId(t)===fmtId(parts[0]));
+            const mods=modsFromFormatString(format),tcg=mods.includes(MOD.THE_CARD_GAME),chartData=typeChartForMods(dex,mods);
+            const rawAttack=move.exists?move.type:Object.keys(window.BattleTypeChart||{}).find(t=>fmtId(t)===fmtId(parts[0]));
+            const attack=tcg?cardGameType(capitalize(rawAttack||'')):rawAttack;
             const defender=dex.species.get(parts[1]);
-            const types=defender.exists?battleQueryView(room,format,defender.name).species.types:parts[1].split('/').map(t=>Object.keys(window.BattleTypeChart||{}).find(key=>fmtId(key)===fmtId(t)));
+            const rawTypes=defender.exists?battleQueryView(room,format,defender.name).species.types:parts[1].split('/').map(t=>Object.keys(window.BattleTypeChart||{}).find(key=>fmtId(key)===fmtId(t)));
+            const types=[...new Set(rawTypes.map(t=>t?(tcg?cardGameType(capitalize(t)):capitalize(t)):t))];
             if(!attack || types.some(t=>!t)) throw new Error('Unknown attacking or defending type.');
             const inverse=formatRuleTokens(format).some(op=>op.kind==='rule'&&op.id==='inversemod');
             let multiplier=1;
             for(const type of types) {
                 const entry=dex.types?.get?.(type);
-                const chart=entry?.damageTaken || window.BattleTypeChart?.[type]?.damageTaken;
+                const chart=tcg?chartData?.[toID(type)]?.damageTaken:entry?.damageTaken||window.BattleTypeChart?.[toID(type)]?.damageTaken;
                 if(!chart) throw new Error('Type data is not loaded.');
-                const code=chart[attack];
+                let code=chart[attack];
+                if(tcg&&inverse&&type==='Normal'&&attack==='Fighting')code=1;
                 let factor=code===1?2:code===2?0.5:code===3?0:1;
                 if(move.id==='freezedry' && type==='Water')factor=2;
+                if(move.id==='thousandarrows' && type===(tcg?'Normal':'Flying'))factor=1;
                 if(inverse)factor=factor===0?2:1/factor;
                 multiplier*=factor;
                 if(move.id==='flyingpress') {
-                    const flying=chart.Flying;
+                    const flying=chart[tcg?'Normal':'Flying'];
                     let f=flying===1?2:flying===2?0.5:flying===3?0:1;
                     if(inverse)f=f===0?2:1/f;
                     multiplier*=f;
@@ -2771,6 +2896,7 @@
         ff:MOD.FRANTIC_FUSIONS,fuse:MOD.FRANTIC_FUSIONS,gg:MOD.GODLY_GIFT,cam:MOD.CAMOMONS,camo:MOD.CAMOMONS,
         '350':MOD.THREE_FIFTY_CUP,cup350:MOD.THREE_FIFTY_CUP,rev:MOD.REVELATIONMONS,forte:MOD.FORTEMONS,
         aaa:MOD.ALMOST_ANY_ABILITY,stab:MOD.STABMONS,staaab:MOD.STABMONS,sketch:MOD.SKETCHMONS,alpha:MOD.ALPHABET_CUP,
+        tcg:MOD.THE_CARD_GAME,tradingcardgame:MOD.THE_CARD_GAME,thecardgame:MOD.THE_CARD_GAME,split:MOD.TYPE_SPLIT,typesplit:MOD.TYPE_SPLIT,tsplit:MOD.TYPE_SPLIT,
         bonus:MOD.BONUS_TYPE,category:MOD.CATEGORY_SWAP,allmoves:MOD.ALL_MOVES,inherit:MOD.INHERITANCE,
     };
     function parseCommandModifiers(argument,dex) {
@@ -2812,7 +2938,7 @@
     async function commandModifierRoom(room,parsed) {
         const dex=parsed.gen?(window.Dex.forGen?.(parsed.gen)||window.Dex):room?.battle?.dex || window.Dex;
         const gen=parsed.gen || dex?.gen || 9;
-        let format='gen'+gen+(parsed.mods.includes(MOD.CONVERGENCE)?'convergence':'customgame');
+        let format='gen'+gen+(parsed.mods.includes(MOD.CONVERGENCE)?'convergence':parsed.mods.includes(MOD.THE_CARD_GAME)?'thecardgame':parsed.mods.includes(MOD.TYPE_SPLIT)?'typesplit':'customgame');
         if(parsed.rules.length)format+=(format.includes('@@@')?',':'@@@')+parsed.rules.join(',');
         const facade=Object.create(room || null);
         facade.id=room?.id || '';
@@ -2842,8 +2968,11 @@
         const dex=room?.battle?.dex||window.Dex;
         const contextRoom=await dataPreviewChallengeContext(room),format=contextRoom.__qolFullFormat;
         const species=resolveBattleSpecies(dex,name);
-        const ctx=battleCommandContext(contextRoom,format,null,species.name);
-        writeCommandDataPreview(room,[renderDataPreviewCard(ctx,null)],generation);
+        const matches=room?.battle ? battleTargetSides(contextRoom,'',true).flatMap(side=>side.pokemon||[])
+            .filter(pokemon=>pokemon?.details && fmtId(String(pokemon.details).split(',')[0])===species.id) : [];
+        const contexts=matches.length ? matches.map(pokemon=>battleDataPreviewContext(contextRoom,format,pokemon))
+            : [battleCommandContext(contextRoom,format,null,species.name)];
+        writeCommandDataPreview(room,contexts.map(ctx=>renderDataPreviewCard(ctx,ctx.pokemon||null,{compact:true})),generation);
     }
     function patchBattleCommands() {
         patchMethod(window.app, 'receive', '__qolBattleCommandReceive', original => function(data) {
@@ -2862,12 +2991,12 @@
             const cmd=BATTLE_COMMAND_ALIASES[rawCommand]||rawCommand, arg=(match[2]||'').trim();
             // Fast native pass-through: parsing runs only for data commands
             // with comma-separated options; it issues no network requests.
-            if ((['dt','details','data','dex','pokedex','pstats','ms','movesearch','nms'].includes(cmd)||/^dt[1-9]$/.test(cmd)) && (arg.includes(',')||/^dt[1-9]$/.test(cmd))) {
+            if ((['dt','details','data','dex','pokedex','pstats','ms','movesearch','nms','weak','weakness','weaknesses','resist','effectiveness'].includes(cmd)||/^dt[1-9]$/.test(cmd)) && (arg.includes(',')||/^dt[1-9]$/.test(cmd))) {
                 let parsed;
                 try { const gen=/^dt([1-9])$/.exec(cmd)?.[1];parsed=parseCommandModifiers(arg,gen?(window.Dex.forGen?.(Number(gen))||window.Dex):room?.battle?.dex || window.Dex);if(gen){parsed.gen=Number(gen);parsed.recognized=true;} }
                 catch(error) {showSmogonPageReply(room,smogonPageEsc(error.message));return;}
                 if(parsed.recognized) {
-                    if(!['ms','movesearch','nms'].includes(cmd) && parsed.argument.includes(',')) {
+                    if(!['ms','movesearch','nms','effectiveness'].includes(cmd) && parsed.argument.includes(',')) {
                         showSmogonPageReply(room,'Unrecognized modifier or conflicting format argument: '+smogonPageEsc(parsed.argument.split(',').slice(1).join(',')));return;
                     }
                     const send=value=>original.call(this,rest[0]===true?id+'|'+value:value,...rest);
@@ -2875,6 +3004,8 @@
                         if(['ms','movesearch','nms'].includes(cmd))return runBattleMoves(context,parsed.argument,cmd).then(handled=>{
                             if(!handled)throw new Error('Specify a Pokémon for a modified move search.');
                         });
+                        if(['weak','weakness','weaknesses','resist'].includes(cmd))return runBattleWeakness(context,cmd,parsed.argument,send);
+                        if(cmd==='effectiveness')return runBattleAdditional(context,cmd,parsed.argument,send);
                         return renderLocalData(context,parsed.argument);
                     }).catch(error=>showSmogonPageReply(room,smogonPageEsc(error.message||error)));
                     return;
@@ -3376,6 +3507,45 @@
         return [...new Set([t1, t2].filter(Boolean))]; // same type -> mono
     }
 
+    const cardGameType = type => ({Bug:'Grass', Ice:'Water', Ghost:'Psychic', Fairy:'Psychic', Poison:'Dark', Rock:'Fighting', Ground:'Fighting', Flying:'Normal'})[type] || type;
+
+    const TCG_MATCHUPS = {
+        Dark:{weak:['Fighting'],resists:['Dark'],immune:['Psychic']},
+        Dragon:{weak:['Dragon'],resists:['Electric','Fire','Grass','Water']},
+        Electric:{resists:['Electric','Steel']}, Fighting:{weak:['Psychic'],resists:['Dark']},
+        Fire:{weak:['Water'],resists:['Fire','Grass','Steel']},
+        Grass:{weak:['Fire'],resists:['Electric','Water','Grass']},
+        Normal:{immune:['Fighting']}, Psychic:{weak:['Dark'],resists:['Fighting','Psychic']},
+        Steel:{weak:['Fire','Fighting'],resists:['Grass','Steel','Normal','Psychic','Dragon']},
+        Water:{weak:['Grass','Electric'],resists:['Fire','Steel','Water']},
+    };
+    let tcgTypeChartSource, tcgTypeChartCache;
+    function typeChartForMods(dex, mods=getActiveMods()) {
+        if(!mods.includes(MOD.THE_CARD_GAME))return window.BattleTypeChart;
+        if(tcgTypeChartSource!==window.BattleTypeChart){
+            tcgTypeChartSource=window.BattleTypeChart;tcgTypeChartCache={};
+            for(const [type,matchups]of Object.entries(TCG_MATCHUPS)){
+                const damageTaken={};for(const attack of Object.keys(TCG_MATCHUPS))damageTaken[attack]=0;
+                for(const [kind,code]of [['weak',1],['resists',2],['immune',3]])for(const attack of matchups[kind]||[])damageTaken[attack]=code;
+                tcgTypeChartCache[toID(type)]={...window.BattleTypeChart?.[toID(type)],damageTaken};
+            }
+        }
+        return tcgTypeChartCache;
+    }
+    function modifiedDimensions(mods,dex,set) {
+        const species=dex.species.get(set.species);
+        let weighthg=Number(species.weighthg??Number(species.weightkg||0)*10),heightm=Number(species.heightm||0);
+        if(mods.includes(MOD.MIX_AND_MEGA)){
+            const stone=mnmLookup(dex,set)?.forme;
+            if(stone){weighthg=Math.max(1,weighthg+Number(stone.formeSpecies.weighthg??stone.formeSpecies.weightkg*10)-Number(stone.baseSpecies.weighthg??stone.baseSpecies.weightkg*10));heightm=Math.max(.1,Math.round((heightm+stone.formeSpecies.heightm-stone.baseSpecies.heightm)*10)/10);}
+        }
+        if(mods.includes(MOD.CROSS_EVOLUTION)){
+            const ce=resolveCrossEvolution(dex,set);
+            if(ce){const donor=ce.cross,prevo=dex.species.get(donor.prevo);weighthg=Math.max(1,weighthg+Number(donor.weighthg??donor.weightkg*10)-Number(prevo.weighthg??prevo.weightkg*10));}
+        }
+        return {weighthg,weightkg:weighthg/10,heightm};
+    }
+
     // Start from the stone's typing, then apply ModifySpecies events in order.
     function modifiedTypes(mods, dex, set) {
         let types = null;
@@ -3393,6 +3563,7 @@
                     next = [...new Set([...natural, bonus.name])];
                 }
             }
+            if (mod === MOD.THE_CARD_GAME) next = [...new Set((types || dex.species.get(set.species)?.types || []).map(cardGameType))];
             if (next) types = next;
         }
         return types;
@@ -4041,7 +4212,7 @@
         if (!stoneId && data.mods.every((mod) => mod === MOD.CROSS_EVOLUTION)) return pair;
         const room = getActiveTeambuilderRoom();
         const needsSet = stoneId || data.mods.some((mod) =>
-            [MOD.GODLY_GIFT, MOD.NATURE_SWAP, MOD.CAMOMONS, MOD.BONUS_TYPE].includes(mod));
+            [MOD.GODLY_GIFT, MOD.NATURE_SWAP, MOD.CAMOMONS, MOD.BONUS_TYPE, MOD.THE_CARD_GAME].includes(mod));
         if (!needsSet && pair.view) return pair.view;
         const view = crossEvolveView(data.dex, pair.base, pair.donor.id, {
             mods: data.mods, room, baseSet: room?.curSet, stoneId, allowBanned: true,
@@ -4098,6 +4269,7 @@
             const type = baseFilterType(rawType);
             let match = true;
             switch (type) {
+                case 'or': match=readOrFilter(target).some(branch=>ceFullMatches(data,pair,[branch],viewForPair));break;
                 case 'fulllist': case 'realbulk': case 'ce': case 'stone': break;
                 case 'stage1': case 'stage2': case 'stage3':
                     match = pair.stage === Number(type.slice(-1)); break;
@@ -4663,7 +4835,10 @@
     // Keep native canLearn untouched: providers need it to identify genuine gains.
     function pokemonMatchesProvider(ctx, original, row, species, kind, target) {
         const providers = kind === 'move' ? MOVE_PROVIDERS : ABILITY_PROVIDERS;
-        const mods = modsForSearch(ctx);
+        // Universal ability legality belongs in the set's ability picker.
+        // Pokémon ability filters must retain native/genuinely shared pools,
+        // otherwise AAA makes every species match every ability.
+        const mods = modsForSearch(ctx).filter(mod => kind !== 'ability' || mod !== MOD.ALMOST_ANY_ABILITY);
         if (!mods.some((mod) => providers[mod])) {
             return original.call(ctx, row, [[kind, target]]);
         }
@@ -4680,7 +4855,7 @@
                 const nativeIds = Object.values(species.abilities || {}).map(toID);
                 if (abilityBanned(bans, id, nativeIds, isPokebilitiesFormat(format))) return false;
                 if (bans?.restrictedAbilities?.has(id) && !nativeIds.includes(id)) return false;
-                return native || (mods.includes(MOD.ALMOST_ANY_ABILITY) && allAbilityIds(ctx.dex).includes(id));
+                return native;
             }
             if (categoryBanned(bans,'moves',id)) return false;
             if (!moveAllowedByGeneration(ctx.dex, ctx.dex.moves.get(id), format)) return false;
@@ -4915,6 +5090,7 @@
 
     const NATDEX_MOVE_FILTER_TYPE = 'mv-natdex'; // = MOVE_FILTER_TYPE + 'natdex'
     const HACKMONS_MOVE_FILTER_TYPE = 'mv-hackmons';
+    const CUSTOM_GAME_MOVE_FILTER_TYPE = 'mv-customgame';
     const NATDEX_SKIP_NONSTANDARD = new Set(['LGPE', 'Unobtainable', 'CAP', 'Gigantamax']);
 
     function natdexMoveIds(dex, species) {
@@ -5081,7 +5257,7 @@
 
     // Almost Any Ability (the AAA format, Pokébilities AAA, or any format with "!Obtainable Abilities"):
     // every ability is legal except banned ones; restricted ones only for Pokémon that have them natively.
-    // Layout: Native (Pokébilities) / Suggested / the rest / All Abilities / Restricted / Banned.
+    // Layout: Native (Pokébilities) / Suggested / All Abilities / Restricted / Banned.
     function suggestedAbilityResults(search, base) {
         const results = base();
         if (!search.species) return results;
@@ -5118,23 +5294,6 @@
         const suggestedRows = abilityRows(SUGGESTED_ABILITIES[toID(search.species)] || []);
 
         const notes = results.filter((r) => r[0] === 'html');
-        const kept = [];
-        for (const r of results) {
-            if (r[0] === 'html') continue;
-            if (r[0] === 'ability') {
-                // Keep native abilities as a distinct top section only when
-                // every native ability is part of the format (Pokébilities).
-                // In ordinary AAA-style formats they are just entries in the
-                // general ability pool, not a special section.
-                if (!pokebilities) continue;
-                if (seen.has(r[1])) continue;
-                seen.add(r[1]);
-                if (!classify(r[1])) continue;
-            }
-            kept.push(r);
-        }
-        const rest = pokebilities ? dropEmptyHeaders(kept) : [];
-
         // Anything the client's own list didn't include.
         const extras = [];
         for (const id of new Set([...allAbilityIds(dex),...(bans?.unbannedAbilities||[])])) {
@@ -5146,7 +5305,6 @@
         return [
             ...notes,
             ...(suggestedRows.length ? [['header', 'Suggested Abilities'], ...suggestedRows] : []),
-            ...rest,
             ...(extras.length ? [['header', 'All Abilities'], ...extras] : []),
             ...(restricted.length ? [['header', 'Restricted Abilities'], ...restricted] : []),
             ...(banned.length ? [['header', 'Banned Abilities'], ...banned] : []),
@@ -5239,10 +5397,12 @@
         let clean = dropEmptyHeaders(normal);
         // Native searches can omit 'Moves' when sorting; insert it only when
         // needed to anchor the banned/illegal sections below the legal results.
+        const firstMove = clean.findIndex((r) => r[0] === 'move');
         if (normalHasMove && (restricted.length || banned.length || illegal.length) &&
-            !clean.some((r) => r[0] === 'header' && String(r[1]) === 'Moves')) {
-            const idx = clean.findIndex((r) => r[0] === 'move');
-            if (idx >= 0) clean.splice(idx, 0, ['header', 'Moves']);
+            !clean.slice(0, firstMove).some((r) => r[0] === 'header')) {
+            // An existing native heading (including Usually useless moves)
+            // already labels this section. Only anchor genuinely unheaded moves.
+            clean.splice(firstMove, 0, ['header', 'Moves']);
         }
         return dropEmptyHeaders([
             ...clean,
@@ -5268,7 +5428,10 @@
                     const groups = this.typedSearch?.__qolGroups;
                     if (Array.isArray(this.results)) {
                         const grouped = groups?.length ? applyGroups(this.results, groups) : this.results;
-                        const out = normalizeMoveLegalitySections(this, grouped);
+                        // Native text searches can bypass the Pokemon result provider.
+                        // Classify the final visible rows too, preserving native highlights.
+                        const out = this.typedSearch?.searchType === 'pokemon'
+                            ? grouped : normalizeMoveLegalitySections(this, grouped);
                         if (out !== this.results) {
                             this.results = out;
                             if (typeof this.getFirstResultIndex === 'function') this.selection = this.getFirstResultIndex();
@@ -5297,8 +5460,8 @@
         const restricted = (id) => !banned(id) && !!bans.restrictedAbilities?.has(id) && !nativeIds.includes(id);
 
         search.__qolGroups = [
-            {header: 'Restricted Abilities', kind: 'ability', test: restricted},
-            {header: 'Banned Abilities', kind: 'ability', test: banned},
+            {header: 'Restricted Abilities', kind: 'ability', test: id=>!(pokebilities&&nativeIds.includes(id))&&restricted(id)},
+            {header: 'Banned Abilities', kind: 'ability', test: id=>!(pokebilities&&nativeIds.includes(id))&&banned(id)},
         ];
         return applyGroups(results, search.__qolGroups);
     }
@@ -5519,12 +5682,35 @@
         return base();
     }
 
+    function cleanAbilityRows(search,rows){
+        return dropEmptyHeaders(rows.filter(row=>row[0]!=='ability'||search.dex.abilities.get(row[1])?.exists));
+    }
+    function nativeAbilityRows(search,rows){
+        const format=getActiveTeambuilderRoom()?.curTeam?.format||search.format;
+        if(!isPokebilitiesFormat(format)||!search.species)return rows;
+        let species=search.dex.species.get(search.species);
+        if(species.isMega)species=search.dex.species.get(species.baseSpecies);
+        const ids=[...new Set(Object.values(species.abilities||{}).map(toID))].filter(id=>search.dex.abilities.get(id)?.exists);
+        if(!ids.length)return rows;
+        const bans=getMergedBansForFormat(format);
+        search.illegalReasons ||= {};
+        for(const id of ids){if(abilityBanned(bans,id,ids,true))search.illegalReasons[id]='Banned';}
+        const notes=rows.filter(row=>row[0]==='html');
+        const rest=dropEmptyHeaders(rows.filter(row=>row[0]!=='html'&&!(row[0]==='ability'&&ids.includes(row[1]))));
+        return [...notes,['header','Native abilities'],...ids.map(id=>['ability',id]),...rest];
+    }
     function patchAbilitySearchResults() {
+        // Both native full lists and text searches can enumerate Dex cache keys.
+        // Exclude failed lookups even if an older installed script created them.
+        patchMethod(window.BattleAbilitySearch?.prototype,'getTable','__qolRealAbilityTable',original=>function(...args){
+            return Object.fromEntries(Object.entries(original.apply(this,args)).filter(([id])=>this.dex.abilities.get(id)?.exists));
+        });
+        patchMethod(window.BattleAbilitySearch?.prototype,'getDefaultResults','__qolRealAbilityDefaults',original=>function(...args){return cleanAbilityRows(this,original.apply(this,args));});
         return patchMethod(window.BattleAbilitySearch?.prototype, 'getBaseResults', '__qolAbilityProvidersPatched', (original) =>
                            function () {
-            return moveBannedAbilitiesToHeader(
-                this, runProviderChain(ABILITY_PROVIDERS, this, () => original.call(this))
-            );
+            return nativeAbilityRows(this,moveBannedAbilitiesToHeader(
+                this, cleanAbilityRows(this,runProviderChain(ABILITY_PROVIDERS, this, () => original.call(this)))
+            ));
         }
                           );
     }
@@ -5560,7 +5746,7 @@
             // wrong-generation moves. Enforce the same game-generation boundary
             // for the final picker, not only the per-provider caches.
             const format = moveProviderFormat(this);
-            const rows = this.__qolHackmonsMoves
+            const rows = this.__qolCustomGameMoves?[['header','Custom Game — all moves'],...Object.keys(window.BattleMovedex||{}).filter(id=>{const m=this.dex.moves.get(id);return m?.exists&&m.gen<=this.dex.gen;}).map(id=>['move',id])]:this.__qolHackmonsMoves
                 ? [['header', 'Moves'], ...Object.keys(window.BattleMovedex || {})
                     .filter((id) => { const m = this.dex.moves.get(id);
                         return m?.exists && m.gen <= this.dex.gen && !m.isZ && !m.isMax; })
@@ -5569,7 +5755,7 @@
             this.__qolNativeMoveIds = new Set(nativeRows(true).filter((row) => row[0] === 'move').map((row) => row[1]));
             this.__qolAddedMoveIds = new Set(rows.filter((row) => row[0] === 'move' &&
                 !this.__qolNativeMoveIds.has(row[1])).map((row) => row[1]));
-            if (this.__qolHackmonsMoves) return rows;
+            if (this.__qolHackmonsMoves||this.__qolCustomGameMoves) return rows;
             const eligible = rows.filter((row) => row[0] !== 'move' ||
                 moveAllowedByGeneration(this.dex, this.dex.moves.get(row[1]), format));
             return moveBannedMovesToHeader(this, eligible, nativeRows);
@@ -5604,10 +5790,12 @@
     function syncNatdexMoveCache(search, filters) {
         const on = Array.isArray(filters) && filters.some((f) => f[0] === NATDEX_MOVE_FILTER_TYPE);
         const hackmons = Array.isArray(filters) && filters.some((f) => f[0] === HACKMONS_MOVE_FILTER_TYPE);
-        if (on === !!search.__qolNatdexMoves && hackmons === !!search.__qolHackmonsMoves) return;
+        const customgame=Array.isArray(filters)&&filters.some(f=>f[0]===CUSTOM_GAME_MOVE_FILTER_TYPE);
+        if (on === !!search.__qolNatdexMoves && hackmons === !!search.__qolHackmonsMoves && customgame===!!search.__qolCustomGameMoves) return;
 
         search.__qolNatdexMoves = on;
         search.__qolHackmonsMoves = hackmons;
+        search.__qolCustomGameMoves=customgame;
         clearSearchCache(search);
         search.illegalReasons = null;
     }
@@ -5645,7 +5833,7 @@
 
     const ALLOWED_POKEMON_FILTER_TYPES = [
         'type', 'color', 'move', 'ability', 'egggroup', 'tier', 'weak', 'resists', 'neutral',
-        'natdex', 'hackmons', 'fe', 'recovery', 'pivot', 'priority', 'removal', 'hazards', 'selfko', 'phaze', 'into', 'from',
+        'natdex', 'hackmons', 'customgame', 'mega', 'fe', 'recovery', 'pivot', 'priority', 'removal', 'hazards', 'selfko', 'phaze', 'into', 'from',
         'legendary', 'boxlegend', 'mythical', 'paradox', 'eeveelution', 'restricted', 'banned', 'realbulk',
         'ce', 'stage1', 'stage2', 'stage3', 'fulllist',
     ];
@@ -5654,6 +5842,8 @@
     const CUSTOM_TOGGLE_FILTERS = {
         natdex: 'National Dex',
         hackmons: 'Hackmons',
+        customgame: 'Custom Game',
+        mega: 'Mega',
         fe: 'Fully Evolved',
         recovery: 'Recovery',
         pivot: 'Pivot',
@@ -5902,11 +6092,15 @@
 
     function pokemonIsBanned(search,species){
         const format=getActiveTeambuilderRoom()?.curTeam?.format||search.format,profile=editorRuleProfile(format),bans=profile.bans;
-        const tier=fmtHas(format,'natdex','nationaldex')?(natdexTierMap(search)?.get(species.id)||''):formatSpeciesTier(search,species);
-        return isBannedByList(bans,species,false,tier)||!!challengeTechnicalReason(species,format,bans,search.dex,profile);
+        const tiers=isNationalDexFormat(format)||profile.clauses.has('natdexmod')?natdexTierMap(search):null;
+        if(pokemonFormeAvailability(search,species,format,profile,tiers))return false;
+        const tier=sp=>tiers?(tiers.get(sp.id)||''):formatSpeciesTier(search,sp);
+        return isBannedByList(bans,species,false,tier(species))||!!challengeTechnicalReason(species,format,bans,search.dex,profile,tier);
     }
+
     function pokemonMatchesCustomToggle(ctx, original, row, species, kind) {
         switch (kind) {
+            case 'mega': return !!species.isMega;
             case 'fe':
                 return isFullyEvolved(species);
             case 'restricted': return isRestrictedInFormat(ctx, species);
@@ -5939,6 +6133,8 @@
     // the 'ability' row type; the displayed text is swapped in by the
     // getResultName/renderRow patches below.
     const CUSTOM_TOGGLE_ALIASES = {
+        customgame: ['custom game', 'custom'],
+        mega: ['mega evolution', 'mega evolved', 'megas'],
         realbulk: ['totalbulk', 'bulk'],
         ce: ['crossevo', 'evos', 'evo', 'evolutions', 'crossevolution', 'cross evolution', 'showevo', 'crosses'],
         fulllist: ['full list', 'fullce', 'all cross evolutions', 'all combos', 'all combinations', 'all evolutions'],
@@ -5948,7 +6144,7 @@
         stage2: ['2', 'stage 2', 'secondstage', '2ndstage', 'second stage'],
         stage3: ['3', 'stage 3', 'thirdstage', '3rdstage', 'third stage'],
     };
-    const NO_NEGATE_TOGGLES = new Set(['realbulk', 'ce', 'stage1', 'stage2', 'stage3', 'fulllist']);
+    const NO_NEGATE_TOGGLES = new Set(['customgame', 'realbulk', 'ce', 'stage1', 'stage2', 'stage3', 'fulllist']);
 
     function customToggleSuggestions(query, negated = false) {
         const q = toSearchId(query);
@@ -6036,25 +6232,44 @@
         return type?.exists || type?.name ? type.name || text : null;
     }
 
-    function pokemonMatchesEffectiveness(dex, species, searchKind, target) {
-        if (!species?.types?.length) return false;
+    function isInverseSearchFormat() {
+        const room=getActiveTeambuilderRoom();
+        const format=room?.curTeam?.format || getEngine()?.typedSearch?.format || '';
+        if (searchPassContext?.inverse.has(format)) return searchPassContext.inverse.get(format);
+        const inverse=fmtHas(String(format).split('@@@')[0],'inverse') || resolveClauseRules(getMergedBansForFormat(format)||emptyBanSections(),format).has('inversemod');
+        searchPassContext?.inverse.set(format,inverse);
+        return inverse;
+    }
 
-        const typeChart = window.BattleTypeChart;
+    function pokemonMatchesEffectiveness(dex, species, searchKind, target, inverse = isInverseSearchFormat(), mods=getActiveMods()) {
+        if (!species?.types?.length) return false;
+        // Effectiveness depends on typing, not species identity. Hundreds of
+        // results share a type pair; evaluate each pair once in this pass.
+        let cache = searchPassContext?.effectiveness.get(dex);
+        if (searchPassContext && !cache) searchPassContext.effectiveness.set(dex, cache = new Map());
+        const key = JSON.stringify([species.types, searchKind, target, inverse,mods.includes(MOD.THE_CARD_GAME)]);
+        if (cache?.has(key)) return cache.get(key);
+
+        const typeChart=typeChartForMods(dex,mods);
+        const tcg=mods.includes(MOD.THE_CARD_GAME);
         if (!typeChart) return false;
 
         const move = dex?.moves?.get?.(target);
-        const attackingType = move?.exists ? move.type : resolveTypeName(dex, target);
+        const rawType=move?.exists?move.type:resolveTypeName(dex,target);
+        const attackingType=tcg?cardGameType(rawType):rawType;
         if (!attackingType) return false;
 
         // BattleTypeChart's outer keys are lowercase ids, damageTaken keys are capitalized.
         const attackingTypeName = capitalize(attackingType);
         let effectiveness = 1;
 
-        for (const defenderType of species.types) {
-            const chartValue = typeChart[toSearchId(defenderType)]?.damageTaken?.[attackingTypeName];
+        for (const defenderType of new Set(tcg?species.types.map(cardGameType):species.types)) {
+            let chartValue = typeChart[toSearchId(defenderType)]?.damageTaken?.[attackingTypeName];
+            if(tcg&&inverse&&defenderType==='Normal'&&attackingTypeName==='Fighting')chartValue=1;
             if (chartValue === undefined) return false;
 
             // damageTaken: 0 neutral, 1 super-effective, 2 resisted, 3 immune
+            if (inverse) {effectiveness *= chartValue === 1 ? 0.5 : chartValue === 2 || chartValue === 3 ? 2 : 1;continue;}
             if (chartValue === 3) {
                 effectiveness = 0;
                 break;
@@ -6063,14 +6278,15 @@
             else if (chartValue === 2) effectiveness *= 0.5;
         }
 
-        if (searchKind === 'weak') return effectiveness > 1;
-        if (searchKind === 'resists') return effectiveness < 1;
-        if (searchKind === 'neutral') return effectiveness === 1;
-        return false;
+        const matches = searchKind === 'weak' ? effectiveness > 1 :
+            searchKind === 'resists' ? effectiveness < 1 : searchKind === 'neutral' && effectiveness === 1;
+        cache?.set(key, matches);
+        return matches;
     }
 
     // Does `species` satisfy one (non-negated) filter?
     function pokemonFilterMatches(search, original, row, species, type, target) {
+        if(type==='or')return pokemonOrMatches(search,original,row,species,target);
         if (type === 'ce' || type === 'stage1' || type === 'stage2' || type === 'stage3') {
             if (!modsForSearch(search).includes(MOD.CROSS_EVOLUTION)) return false;
             const stage = crossEvolutionStage(search.dex, species);
@@ -6078,7 +6294,7 @@
             return stage === Number(type.slice(-1));
         }
         if (type === 'color') return isMonoColorSearch(getEngine()) && pokemonColorName(species.color) === pokemonColorName(target);
-        if (type === 'natdex' || type === 'hackmons') return pokemonFormatPool(search, type).ids.has(species.id);
+        if (type === 'natdex' || type === 'hackmons' || type === 'customgame') return pokemonFormatPool(search, type).ids.has(species.id);
         if (EFFECT_LABELS[type]) return pokemonMatchesEffectiveness(search.dex, species, type, target);
         if (type === 'into') return !!crossEvolveView(search.dex, species, target);
         if (type === 'from') return !!crossEvolveView(search.dex, search.dex.species.get(target), species.id);
@@ -6116,6 +6332,8 @@
                 }
                 if (!negated && (type === 'into' || type === 'from')) {
                     matches = !!preview;
+                } else if (!preview && type === 'type' && modsForSearch(this).includes(MOD.THE_CARD_GAME)) {
+                    matches = species.types.map(cardGameType).some(name => toID(name) === toID(target));
                 } else if (preview && type === 'type') {
                     matches = preview.types.some((name) => toID(name) === toID(target));
                 } else if (preview?.abilities && type === 'ability') {
@@ -6174,75 +6392,72 @@
         return toID(formatSpecies?.exists ? formatSpecies.tier : species.tier);
     }
 
-    function applyGenericBans(search, results) {
-        if ((getEngine()?.filters || []).some(([type]) => type === 'hackmons')) {
-            // Pure Hackmons is an unbanned search pool, not the original
-            // format's banlist applied on top of a different species table.
-            for (const row of results) {
-                const why = search.illegalReasons?.[row[1]];
-                if (row[0] === 'pokemon' && /^(?:Banned|Restricted)\b/.test(why || '')) {
-                    delete search.illegalReasons[row[1]];
-                }
-            }
-            return results.filter((row) => row[0] !== 'header' || !/^(Banned|Restricted)\b/i.test(String(row[1])));
+    function applyGenericBans(search,results,includeOmitted=false){
+        if(results.some(row=>row[0]==='pokemon'&&ceFullIds(row[1])))return results; // Pair legality is validated by the CE provider.
+        if((getEngine()?.filters||[]).some(([type])=>type==='hackmons')){
+            for(const row of results)if(row[0]==='pokemon'&&/^(?:Banned|Restricted)\b/.test(search.illegalReasons?.[row[1]]||''))delete search.illegalReasons[row[1]];
+            return results.filter(row=>row[0]!=='header'||!/^(Banned|Restricted)\b/i.test(String(row[1])));
         }
-        const banFormat = getActiveTeambuilderRoom()?.curTeam?.format || search.format;
-        const bans = getMergedBansForFormat(banFormat);
-        if (!bans) return orderRuleSections(results);
-        const natdexFormat = fmtHas(banFormat, 'natdex', 'nationaldex');
-        const tierMap = natdexFormat ? natdexTierMap(search) : null;
-        const formatTier = (sp) => natdexFormat ? (tierMap?.get(sp.id) || '') : formatSpeciesTier(search, sp);
-        const pokebilities = isPokebilitiesFormat(banFormat);
-        const ruleProfile=editorRuleProfile(banFormat,bans);
-        const reason = (sp) => {
-            if (isBannedByList(bans, sp, false, formatTier(sp))) return 'Banned';
-            const technical=challengeTechnicalReason(sp,banFormat,bans,search.dex,ruleProfile);
-            if(technical)return 'Banned by technicality: '+technical;
-            if (!pokebilities) return null;
-            const ability = nativeBannedAbility(bans, sp);
-            if (ability) return `Banned ability: ${ability}`;
-            const combo = nativeBannedCombo(bans, sp);
-            return combo ? `Banned ability combination: ${combo}` : null;
+        const format=getActiveTeambuilderRoom()?.curTeam?.format||search.format;
+        const bans=getMergedBansForFormat(format)||emptyBanSections(),profile=editorRuleProfile(format,bans);
+        const natdex=isNationalDexFormat(format)||profile.clauses.has('natdexmod');
+        const tiers=natdex?natdexTierMap(search):null;
+        const tier=sp=>natdex?(tiers?.get(sp.id)||''):formatSpeciesTier(search,sp);
+        const reasons=new Map();
+        const computeReason=sp=>{
+            if(isBannedByList(bans,sp,false,tier(sp)))return 'Banned';
+            const technical=challengeTechnicalReason(sp,format,bans,search.dex,profile,tier);
+            return technical?'Banned by technicality: '+technical:null;
         };
-        // Group format bans without replacing native legality reasons. A
-        // banlist match does not make an unavailable native form selectable.
-        const allowed = [];
-        const blocked = new Map();
-        const technical = new Map();
-        const restricted = new Map();
-        if (!search.illegalReasons) search.illegalReasons = {};
-        for (const row of results) {
-            if (row[0] !== 'pokemon') {
-                allowed.push(row);
+        const reason=sp=>{if(!reasons.has(sp.id))reasons.set(sp.id,computeReason(sp));return reasons.get(sp.id);};
+        const view=pokemonAvailabilityContext(search,format,profile);
+        const rows=results.slice(),have=new Set(rows.filter(r=>r[0]==='pokemon').map(r=>r[1]));
+        // The native blank search omits its complement entirely. Restore
+        // format-banned entries here too, not only after a filter is applied.
+        if(includeOmitted)for(const row of search.baseIllegalResults||[]){
+            if(row[0]!=='pokemon'||have.has(row[1]))continue;
+            const sp=search.dex.species.get(row[1]);
+            if(sp?.exists&&reason(sp)){rows.push(row);have.add(row[1]);}
+        }
+        const normal=[],restricted=new Map(),technical=new Map(),banned=new Map(),illegal=new Map(),seen=new Set();
+        search.illegalReasons ||= {};search.__qolBanReasons={};
+        const native=effectivePokemonNativePool(search,format);
+        for(const row of rows){
+            if(row[0]!=='pokemon'){
+                if(row[0]!=='header'||!/^(?:banned|restricted|illegal)\b/i.test(String(row[1])))normal.push(row);
                 continue;
             }
-            const sp = search.dex.species.get(row[1]);
-            const why = reason(sp);
-            const unavailableForm = sp?.id !== toID(sp?.baseSpecies || sp?.name) && (sp?.gen > search.dex.gen || sp?.isNonstandard === 'Future' || (sp?.isNonstandard === 'Past' && !natdexFormat) || (!natdexFormat && search.illegalReasons?.[row[1]] === 'Illegal' && (sp?.battleOnly || sp?.isMega || sp?.isPrimal || sp?.isNonstandard)));
-            const visibleTechnical=why?.startsWith('Banned by technicality:')&&sp.gen<=search.dex.gen&&(!sp.isNonstandard||(natdexFormat&&sp.isNonstandard==='Past'));
-            if (why && unavailableForm && !visibleTechnical && !bans.species.has(sp.id) && !bans.unbanned.has(sp.id)) continue;
-            if (why) {
-                const group=why.startsWith('Banned by technicality:')?technical:blocked;
-                if (!group.has(row[1])) group.set(row[1], row);
-                const previous = search.illegalReasons[row[1]];
-                const unavailable = !sp?.exists || sp.battleOnly || sp.isMega || sp.isPrimal ||
-                    sp.gen > search.dex.gen || (sp.isNonstandard && !(natdexFormat && sp.isNonstandard === 'Past'));
-                if(group===technical)delete search.illegalReasons[row[1]];
-                else if (!previous || (previous === 'Illegal' && !unavailable)) search.illegalReasons[row[1]] = why;
-            } else if (search.illegalReasons[row[1]] !== 'Illegal' &&
-                       (bans.restricted.has(row[1]) || bans.restrictedBase.has(toID(sp.baseSpecies || sp.name)))) {
-                if (!restricted.has(row[1])) restricted.set(row[1], row);
-                if (search.illegalReasons[row[1]] === 'Restricted') delete search.illegalReasons[row[1]];
-            } else {
-                allowed.push(row);
+            if(seen.has(row[1]))continue;seen.add(row[1]);
+            const sp=search.dex.species.get(row[1]);
+            const availability=pokemonFormeAvailability(search,sp,format,profile,tiers,view);
+            if(availability==='hidden')continue;
+            if(availability==='illegal'){illegal.set(sp.id,row);search.illegalReasons[sp.id]='Illegal';continue;}
+            const why=reason(sp);
+            if(why){
+                search.__qolBanReasons[sp.id]=why;
+                if(why.startsWith('Banned by technicality:')){technical.set(sp.id,row);delete search.illegalReasons[sp.id];}
+                else {banned.set(sp.id,row);search.illegalReasons[sp.id]='Banned';}
+                continue;
+            }
+            const sources=[].concat(sp.battleOnly||((sp.isMega||sp.isPrimal)?sp.changesFrom||sp.baseSpecies:[]));
+            const selectable=native.ids.has(sp.id)||bans.unbanned.has(sp.id)||sources.some(name=>native.ids.has(toID(name)))||!profile.clauses.has('obtainableformes');
+            if(search.illegalReasons[sp.id]==='Illegal'&&!selectable){illegal.set(sp.id,row);continue;}
+            if(search.illegalReasons[sp.id]==='Illegal'||/^(Banned|Restricted)\b/.test(search.illegalReasons[sp.id]||''))delete search.illegalReasons[sp.id];
+            if(bans.restricted.has(sp.id)||bans.restrictedBase.has(toID(sp.baseSpecies||sp.name)))restricted.set(sp.id,row);
+            else normal.push(row);
+        }
+        const engine=getEngine();
+        if(engine?.typedSearch===search&&engine.sortCol&&typeof search.sort==='function'){
+            for(const group of [restricted,technical,banned,illegal])if(group.size){
+                const sorted=search.sort([...group.values()],engine.sortCol,engine.reverseSort);
+                group.clear();for(const row of sorted)if(row[0]==='pokemon')group.set(row[1],row);
             }
         }
-        return orderRuleSections([
-            ...allowed,
-            ...(restricted.size ? [['header', 'Restricted'], ...restricted.values()] : []),
-            ...(technical.size ? [['header', 'Banned by technicality'], ...technical.values()] : []),
-            ...(blocked.size ? [['header', 'Banned'], ...blocked.values()] : []),
-        ]);
+        return orderRuleSections([...normal,
+            ...(restricted.size?[['header','Restricted'],...restricted.values()]:[]),
+            ...(technical.size?[['header','Banned by technicality'],...technical.values()]:[]),
+            ...(banned.size?[['header','Banned'],...banned.values()]:[]),
+            ...(illegal.size?[['header',TL(['Illegal results'])],...illegal.values()]:[])]);
     }
 
     // Godly Gift: other Restricted mons move to an "Illegal results" section.
@@ -6259,27 +6474,62 @@
     // Build a separate native search so PS initializes formatType and generation
     // correctly without changing the team's format or the live search's Dex.
     const pokemonFormatPoolCache = new WeakMap();
-    function pokemonFormatPool(search, kind) {
-        const gen = search.dex.gen;
-        const hasNatdexTable = !!window.BattleTeambuilderTable?.[`gen${gen}natdex`];
-        // This chip selects a dex, not the National Dex OU banlist. AG includes
-        // every standard tier; the team's actual format bans still apply later.
-        const format = `gen${gen}${kind === 'natdex'
-            ? (hasNatdexTable ? 'nationaldexag' : 'anythinggoes') : 'purehackmons'}`;
-        let cache = pokemonFormatPoolCache.get(search);
-        if (!cache || cache.dex !== search.dex || cache.table !== window.BattleTeambuilderTable) {
-            cache = {dex: search.dex, table: window.BattleTeambuilderTable, pools: new Map()};
-            pokemonFormatPoolCache.set(search, cache);
+    function nativePokemonPool(search,format) {
+        let cache=pokemonFormatPoolCache.get(search);
+        if(!cache||cache.dex!==search.dex||cache.table!==window.BattleTeambuilderTable||cache.natdexTable!==window.BattleTeambuilderTable?.['gen'+search.dex.gen+'natdex']){
+            cache={dex:search.dex,table:window.BattleTeambuilderTable,natdexTable:window.BattleTeambuilderTable?.['gen'+search.dex.gen+'natdex'],pools:new Map()};pokemonFormatPoolCache.set(search,cache);
         }
-        if (!cache.pools.has(format)) {
-            const native = new window.BattlePokemonSearch('pokemon', format);
-            const rows = native.getBaseResults();
-            cache.pools.set(format, {
-                search: native, rows,
-                ids: new Set(rows.filter((row) => row[0] === 'pokemon').map((row) => row[1])),
-            });
+        if(!cache.pools.has(format)){
+            const native=new window.BattlePokemonSearch('pokemon',format);
+            let getBase=window.BattlePokemonSearch.prototype.getBaseResults;
+            while(getBase.__original)getBase=getBase.__original;
+            const rows=getBase.call(native);
+            cache.pools.set(format,{search:native,rows,ids:new Set(rows.filter(r=>r[0]==='pokemon').map(r=>r[1]))});
         }
         return cache.pools.get(format);
+    }
+    function pokemonFormatPool(search,kind){
+        const gen=search.dex.gen,hasNatdex=!!window.BattleTeambuilderTable?.[`gen${gen}natdex`];
+        const format=kind==='customgame'?`gen${gen}customgame`:`gen${gen}${kind==='natdex'?(hasNatdex?'nationaldexag':'anythinggoes'):'purehackmons'}`;
+        const pool=nativePokemonPool(search,format);
+        if(kind==='customgame'&&!pool.customRows){
+            pool.rows=[['header','Custom Game — all Pokémon'],...Object.keys(window.BattlePokedex||{}).filter(id=>{const sp=search.dex.species.get(id);return sp?.exists&&sp.id===id&&sp.gen<=gen;}).map(id=>['pokemon',id])];
+            pool.ids=new Set(pool.rows.filter(r=>r[0]==='pokemon').map(r=>r[1]));pool.customRows=true;
+        }
+        return pool;
+    }
+    function effectivePokemonNativePool(search,format){
+        let base=String(format||'').split('@@@')[0];
+        if(isNationalDexFormat(format)&&!fmtHas(base,'nationaldex','natdex'))base=base.replace(/^(gen\d+)/,'$1nationaldex');
+        return nativePokemonPool(search,base||'gen'+search.dex.gen+'customgame');
+    }
+    // Distinguish intrinsic availability from a format ban. Native search
+    // complements also contain banned/hidden legal formes, so an old "Illegal"
+    // flag is not itself evidence that a Mega or transformation is unobtainable.
+    function pokemonAvailabilityContext(search,format,profile){
+        const cache=searchPassContext&&(searchPassContext.formeViews ||= new WeakMap());
+        const hit=cache?.get(search);
+        if(hit?.format===format&&hit.bans===profile.bans)return hit;
+        const filters=getEngine()?.filters||[];
+        const view={format,bans:profile.bans,native:effectivePokemonNativePool(search,format),
+            allDisplay:filters.some(([kind])=>kind==='customgame'||kind==='hackmons')||/customgame|purehackmons|balancedhackmons/.test(String(format).split('@@@')[0]),
+            natdex:isNationalDexFormat(format)||profile.clauses.has('natdexmod')};
+        cache?.set(search,view);return view;
+    }
+    function pokemonFormeAvailability(search,sp,format,profile,tierMap,view=pokemonAvailabilityContext(search,format,profile)){
+        if(!sp?.exists)return 'hidden';
+        if(sp.gen>search.dex.gen)return 'illegal';
+        const explicit=profile.bans.unbanned.has(sp.id);
+        const {native,allDisplay,natdex}=view;
+        if(!allDisplay&&!explicit&&((/Gmax$/i.test(sp.forme||'')&&!native.ids.has(sp.id))||sp.isNonstandard==='Custom'))return 'hidden';
+        if(explicit)return null;
+        const tier=natdex?tierMap?.get(sp.id):toID(sp.tier);
+        // NatDex Mod explicitly rejects its own Illegal/Unreleased entries;
+        // +Past/+Unobtainable is not permission to use boss-only formes.
+        if(natdex&&(tier==='illegal'||tier==='unreleased'&&profile.clauses.has('obtainable')))return 'illegal';
+        if(natdex&&sp.isNonstandard&&sp.isNonstandard!=='Past'&&!native.ids.has(sp.id)&&!profile.bans.unbanned.has(toID(sp.isNonstandard)))return 'illegal';
+        if(!natdex&&(profile.clauses.has('obtainable')||profile.clauses.has('obtainableformes'))&&sp.isNonstandard&&!native.ids.has(sp.id)&&!profile.bans.unbanned.has(toID(sp.isNonstandard)))return 'illegal';
+        return null;
     }
 
     // The native search does not parse custom rules or server-side /formathelp.
@@ -6305,10 +6555,16 @@
     }
 
     function patchPokemonSearchResults() {
+        patchMethod(window.BattleMoveSearch?.prototype, 'getBaseResults', '__qolCustomGameMoves', original => function() {
+            const format=getActiveTeambuilderRoom()?.curTeam?.format || this.format;
+            if(String(format).split('@@@')[0]!=='gen9customgame')return original.call(this);
+            return [['header','Custom Game — all moves'],...Object.keys(window.BattleMovedex || {}).filter(id=>{const m=this.dex.moves.get(id);return m?.exists&&m.gen<=this.dex.gen;}).map(id=>['move',id])];
+        });
         patchMethod(window.BattlePokemonSearch?.prototype, 'getBaseResults', '__qolUnbannedPoolPatched', (original) =>
             function () {
-                const rows = original.call(this);
                 const format = getActiveTeambuilderRoom()?.curTeam?.format || this.format;
+                const rows = isNationalDexFormat(format)?effectivePokemonNativePool(this,format).rows:original.call(this);
+                if(String(format).split('@@@')[0]==='gen9customgame')return [['header','Custom Game — all Pokémon'],...Object.keys(window.BattlePokedex||{}).filter(id=>{const sp=this.dex.species.get(id);return sp?.exists&&sp.id===id&&sp.gen<=this.dex.gen;}).map(id=>['pokemon',id])];
                 const bans = getMergedBansForFormat(format);
                 const isMegaConv = isConvergenceMegamons(format);
                 const explicit = isMegaConv ? explicitlyUnbannedForms(format) : new Set();
@@ -6350,8 +6606,9 @@
             });
         patchMethod(window.BattlePokemonSearch?.prototype, 'getTier', '__qolPoolTierPatched', (original) =>
             function (species) {
-                return this.__qolPokemonPool
-                    ? this.__qolPokemonPool.search.getTier(species) : original.call(this, species);
+                const format=getActiveTeambuilderRoom()?.curTeam?.format||this.format;
+                const pool=this.__qolPokemonPool||(isNationalDexFormat(format)?pokemonFormatPool(this,'natdex'):null);
+                return original.call(pool?.search||this,species);
             });
         return patchMethod(window.BattlePokemonSearch?.prototype, 'getResults', '__qolPokemonResultsPatched', (original) =>
                            function (filters, sortCol, reverseSort) {
@@ -6411,7 +6668,7 @@
             // Keep the pool separate so removing the chip restores the native list.
             const ceDonorBrowse = modsForSearch(this).includes(MOD.CROSS_EVOLUTION) &&
                 Array.isArray(filters) && filters.some(([type]) => ['ce', 'stage1', 'stage2', 'stage3'].includes(type));
-            const poolKind = ['hackmons', 'natdex'].find((kind) =>
+            const poolKind = ['customgame', 'hackmons', 'natdex'].find((kind) =>
                 Array.isArray(filters) && filters.some(([type]) => type === kind)) || null;
             const pool = poolKind ? pokemonFormatPool(this, poolKind) : null;
             if (this.__qolPokemonPool !== pool) {
@@ -6458,6 +6715,22 @@
                 this.illegalReasons = {...this.__qolNativeIllegalReasons};
             }
 
+            if (String(providerFormat).includes('@@@')) {
+                if (!this.baseResults) this.baseResults = this.getBaseResults();
+                if (!this.baseIllegalResults) {
+                    // Initialize the client's complement first.
+                    original.call(this, [], sortCol, reverseSort);
+                }
+                if (Array.isArray(this.baseIllegalResults)) {
+                    const have = new Set([...this.baseResults, ...this.baseIllegalResults].filter(r => r[0] === 'pokemon').map(r => r[1]));
+                    for (const id of Object.keys(window.BattlePokedex || {})) {
+                        const sp = this.dex.species.get(id);
+                        if (!sp?.exists || sp.gen > this.dex.gen || have.has(id) || !(sp.battleOnly || sp.isMega || sp.isPrimal || sp.isNonstandard === 'Unobtainable')) continue;
+                        this.baseIllegalResults.push(['pokemon', id]);
+                        (this.illegalReasons ||= {})[id] = 'Illegal';
+                    }
+                }
+            }
             let results = original.call(this, filters, sortCol, reverseSort);
             if (!Array.isArray(results)) return results;
             if (this.__qolIllegalPool !== this.baseIllegalResults) {
@@ -6466,11 +6739,11 @@
             }
             if (isMnmSearch(this)) {
                 results = dropEmptyHeaders(results.filter(
-                    (r) => r[0] !== 'pokemon' || !requiresHeldItem(this.dex.species.get(r[1]))
+                    (r) => r[0] !== 'pokemon' || this.illegalReasons?.[r[1]] === 'Illegal' || !requiresHeldItem(this.dex.species.get(r[1]))
                 ));
             }
 
-            results = applyGenericBans(this, results);
+            results = applyGenericBans(this, results, !filters?.length);
             return applyGodlyGiftLegality(this, results);
         }
                           );
@@ -6584,7 +6857,7 @@
     function movePreviewContext(search, slot = undefined) {
         const room = getActiveTeambuilderRoom();
         const mods = modsForSearch(search);
-        if (!mods.includes(MOD.REVELATIONMONS) && !mods.includes(MOD.CATEGORY_SWAP)) return null;
+        if (!mods.some(mod => [MOD.REVELATIONMONS, MOD.CATEGORY_SWAP, MOD.THE_CARD_GAME, MOD.TYPE_SPLIT].includes(mod))) return null;
         const set = search?.set || room?.curSet;
         const dex = search?.dex || room?.curTeam?.dex;
         if (!set?.species || !dex) return null;
@@ -6608,13 +6881,15 @@
             const previewSet = {...set, evs: {...set.evs}, ivs: {...set.ivs}};
             category = room.getStat('atk', previewSet) > room.getStat('spa', previewSet) ? 'Physical' : 'Special';
         }
+        if (mods.includes(MOD.THE_CARD_GAME)) type = cardGameType(type);
+        if (mods.includes(MOD.TYPE_SPLIT) && category !== 'Status') category = ['Fire','Water','Grass','Electric','Ice','Psychic','Dragon','Dark','Fairy'].includes(type) ? 'Special' : 'Physical';
         if (type === move.type && category === move.category) return move;
         return {...move, type, category};
     }
 
     function withMovePreviews(dex, set, mods, slot, fn) {
         if (!dex?.moves?.get || !set?.species ||
-            !mods.some((mod) => mod === MOD.REVELATIONMONS || mod === MOD.CATEGORY_SWAP)) return fn();
+            !mods.some((mod) => [MOD.REVELATIONMONS, MOD.CATEGORY_SWAP, MOD.THE_CARD_GAME, MOD.TYPE_SPLIT].includes(mod))) return fn();
         const context = movePreviewContext({dex, set, __qolProviderMods: mods}, slot);
         const moves = dex.moves;
         const original = moves.get;
@@ -6984,6 +7259,7 @@
             noNegate: true,
             test: () => true,
         },
+        customgame: {label:'Custom Game',aliases:['custom game','custom'],desc:'Show every move available in this generation, including special moves',noNegate:true,test:()=>true},
         hackmons: {
             label: 'Hackmons', aliases: ['purehackmons'],
             desc: 'Show all moves without learnset or format bans',
@@ -7016,7 +7292,7 @@
     // ---------- coverage ----------
 
     const allTypeNames = () =>
-    Object.keys(window.BattleTypeChart || {})
+    Object.keys(typeChartForMods(null)||{})
     .filter((id) => id !== 'stellar')
     .map((id) => ({id, name: id.charAt(0).toUpperCase() + id.slice(1)}));
 
@@ -7054,10 +7330,11 @@
 
     function typeMultiplier(dex, move, atk, def) {
         if (move.id === 'freezedry' && def === 'Water') return 2;
-        if (move.id === 'thousandarrows' && def === 'Flying') return 1;
+        if (move.id === 'thousandarrows' && (def === 'Flying'||getActiveMods().includes(MOD.THE_CARD_GAME)&&cardGameType(def)==='Normal')) return 1;
 
-        const v = dex?.types?.get?.(def)?.damageTaken?.[atk] ??
-              window.BattleTypeChart?.[toID(def)]?.damageTaken?.[atk];
+        const mods=getActiveMods(),tcg=mods.includes(MOD.THE_CARD_GAME);
+        if(tcg){atk=cardGameType(atk);def=cardGameType(def);}
+        const v=tcg?typeChartForMods(dex,mods)?.[toID(def)]?.damageTaken?.[atk]:dex?.types?.get?.(def)?.damageTaken?.[atk]??window.BattleTypeChart?.[toID(def)]?.damageTaken?.[atk];
         return v === 1 ? 2 : v === 2 ? 0.5 : v === 3 ? 0 : 1;
     }
 
@@ -7143,7 +7420,7 @@
                            function (row, filters) {
             const custom = (filters || []).filter((f) => isMoveCustomFilter(f[0]));
             const context = movePreviewContext(this);
-            const changed = context?.mods.some((mod) => mod === MOD.REVELATIONMONS || mod === MOD.CATEGORY_SWAP);
+            const changed = context?.mods.some((mod) => [MOD.REVELATIONMONS, MOD.CATEGORY_SWAP, MOD.THE_CARD_GAME, MOD.TYPE_SPLIT].includes(mod));
             if (!custom.length && !changed) return original.call(this, row, filters);
             if (row[0] !== 'move') return original.call(this, row, filters);
 
@@ -7158,12 +7435,12 @@
             return custom.every(([rawType, value]) => {
                 const negated = isNegatedFilterType(rawType);
                 const type = baseFilterType(rawType);
-                if (type === NATDEX_MOVE_FILTER_TYPE || type === HACKMONS_MOVE_FILTER_TYPE) return true; // pool selector
+                if (type === NATDEX_MOVE_FILTER_TYPE || type === HACKMONS_MOVE_FILTER_TYPE || type === CUSTOM_GAME_MOVE_FILTER_TYPE) return true; // pool selector
 
                 let matches;
                 if (type.startsWith(MOVE_FILTER_TYPE)) {
                     const key = type.slice(MOVE_FILTER_TYPE.length);
-                    matches = key === 'cov'
+                    matches = key==='or'?moveOrMatches(move,value,Object.assign(matchesNative,{search:this})):key === 'cov'
                         ? moveCovers(this.dex, move, coverageTypesFromValue(value))
                     : !!MOVE_TOGGLES[key]?.test(move, this);
                 } else {
@@ -7191,6 +7468,7 @@
     }
 
     function moveFind(engine, original, query) {
+        if(String(query).includes('|'))return runBypassTextSearch(engine,'or:'+String(query).toLowerCase(),query);
         const raw = String(query || '').trim();
         if (!raw.startsWith('!') && !isCoverageQuery(raw)) {
             engine.__qolMoveNegate = false;
@@ -7201,6 +7479,7 @@
     }
 
     function moveTextSearch(engine, original, query) {
+        if(String(query).includes('|'))return orTextSearch(engine,query);
         const raw = String(query || '').trim();
         const negated = raw.startsWith('!');
         const body = (negated ? raw.slice(1) : raw).trim();
@@ -7238,6 +7517,7 @@
     }
 
     function moveAddFilter(engine, original, entry) {
+        if(String(entry?.[1]).startsWith(OR_ROW_PREFIX))return addOrFilter(engine,entry);
         const negated = !!engine.__qolMoveNegate;
         const type = entry?.[0];
         const id = entry?.[1];
@@ -7259,6 +7539,7 @@
     }
 
     function moveResultName(engine, original, result) {
+        if(String(result?.[1]).startsWith(OR_ROW_PREFIX))return orFilterLabel(result[1].slice(OR_ROW_PREFIX.length));
         const id = typeof result?.[1] === 'string' ? result[1] : '';
         if (id.toLowerCase().startsWith(MOVE_ROW_PREFIX)) {
             const info = moveFilterRowInfo(id);
@@ -7271,6 +7552,7 @@
     // client treat them as search separators.
     let coverageSeparatorFixInstalled = false;
     function installCoverageSeparatorFix() {
+        installOrSeparatorFix();
         if (coverageSeparatorFixInstalled) return;
         coverageSeparatorFixInstalled = true;
 
@@ -7307,7 +7589,90 @@
     // handler by the active search type. Handlers get (engine, original, ...args).
     // ====================================================================
 
+    const OR_ROW_PREFIX='qol-or ';
+    function readOrFilter(value){
+        try{const rows=JSON.parse(decodeURIComponent(value));return Array.isArray(rows)&&rows.length>=2&&rows.length<=8&&rows.every(r=>Array.isArray(r)&&r.length===2&&r.every(x=>typeof x==='string'&&x.length<=180)&&/^!?(?:type|move|ability|tier|egggroup|color|weak|resists|neutral|fe|recovery|pivot|priority|removal|hazards|selfko|phaze|restricted|banned|legendary|boxlegend|mythical|paradox|eeveelution|category|mv-[a-z]+)$/.test(r[0])&&r[0]!=='mv-or'&&r[0]!=='!mv-or')?rows:[];}catch{return [];}
+    }
+    function orBranchLabel([raw,value]){
+        const type=baseFilterType(raw);let text=value;
+        if(type==='move')text=window.Dex.moves.get(value).name||value;
+        else if(type.startsWith('mv-'))text=MOVE_TOGGLES[type.slice(3)]?.label||value;
+        else if(CUSTOM_TOGGLE_FILTERS[type])text=CUSTOM_TOGGLE_FILTERS[type];
+        else if(EFFECT_LABELS[type])text=EFFECT_LABELS[type]+' '+value;
+        return (isNegatedFilterType(raw)?'!':'')+text;
+    }
+    function orFilterLabel(value){return '('+readOrFilter(value).map(orBranchLabel).join(' | ')+')';}
+    function parseOrBranch(engine,text){
+        let negated=false; text=text.trim();if(text.startsWith('!')){negated=true;text=text.slice(1).trim();}
+        const kind=engine.typedSearch?.searchType,id=toSearchId(text),wrap=(type,value)=>[(negated?'!':'')+type,value];
+        const types=Object.keys(window.BattleTypeChart||{}),type=types.find(t=>toSearchId(t)===id);
+        if(type)return wrap('type',type.charAt(0).toUpperCase()+type.slice(1));
+        if(kind==='move'){
+            const category=['Physical','Special','Status'].find(t=>toSearchId(t)===id);if(category)return wrap('category',category);
+            const found=Object.entries(MOVE_TOGGLES).find(([key,def])=>key!=='new'&&[key,def.label,...def.aliases].some(x=>toSearchId(x)===id));
+            return found?wrap('mv-'+found[0],found[1].label):null;
+        }
+        if(kind!=='pokemon')return null;
+        const effect=/^(weak|resists|neutral)\s+(.+)$/i.exec(text);
+        if(effect){const t=types.find(t=>toSearchId(t)===toSearchId(effect[2]));return t?wrap(effect[1].toLowerCase(),t.charAt(0).toUpperCase()+t.slice(1)):null;}
+        const toggle=Object.entries(CUSTOM_TOGGLE_FILTERS).find(([key,label])=>!['natdex','hackmons','customgame','realbulk','ce','stage1','stage2','stage3','fulllist'].includes(key)&&[key,label,...(CUSTOM_TOGGLE_ALIASES[key]||[])].some(x=>toSearchId(x)===id));
+        if(toggle)return wrap(toggle[0],toggle[1]);
+        const explicit=/^(move|ability|tier|egggroup|color)\s*:\s*(.+)$/i.exec(text),value=explicit?explicit[2]:text;
+        for(const [type,db]of [['ability',engine.dex.abilities],['move',engine.dex.moves]]){if(explicit&&explicit[1].toLowerCase()!==type)continue;const hit=db?.get(value);if(hit?.exists)return wrap(type,type==='move'?hit.id:hit.name);}
+        if((!explicit||explicit[1].toLowerCase()==='tier')&&/^(ag|uber|ou|uubl|uu|rubl|ru|nubl|nu|publ|pu|zu|nfe|lc)$/i.test(value))return wrap('tier',/^uber$/i.test(value)?'Uber':value.toUpperCase());
+        const egg=['Monster','Water 1','Bug','Flying','Field','Fairy','Grass','Human-Like','Water 3','Mineral','Amorphous','Water 2','Ditto','Dragon','Undiscovered'].find(x=>toSearchId(x)===toSearchId(value));
+        if(explicit?.[1].toLowerCase()==='egggroup'&&egg)return wrap('egggroup',egg);
+        if(explicit?.[1].toLowerCase()==='color'&&isMonoColorSearch(engine)&&pokemonColorName(value))return wrap('color',pokemonColorName(value));
+        return null;
+    }
+    function orTextSearch(engine,query){
+        const parts=String(query).split('|');let prior=null,branches=[];
+        if(!parts[0].trim()){
+            prior=engine.filters?.at(-1);if(prior){branches=baseFilterType(prior[0])==='or'||prior[0]==='mv-or'?readOrFilter(prior[1]):[prior];}
+            parts.shift();
+        }
+        const parsed=parts.map(part=>parseOrBranch(engine,part));
+        if(parsed.some(x=>!x)||(!branches.length&&prior)||(!prior&&!String(query).split('|')[0].trim()))return [['header','Complete each filter on either side of |']];
+        branches.push(...parsed);branches=branches.filter((r,i)=>branches.findIndex(x=>x[0]===r[0]&&x[1]===r[1])===i);
+        const value=encodeURIComponent(JSON.stringify(branches));
+        if(!readOrFilter(value).length)return [['header','Use two to eight different filters with |']];
+        engine.__qolOrPending={value,prior:prior?.slice()};resetPokemonModes(engine);engine.__qolMoveNegate=false;
+        return [['header','OR filter'],['ability',OR_ROW_PREFIX+value,0,0]];
+    }
+    function addOrFilter(engine,entry){
+        const value=String(entry[1]).slice(OR_ROW_PREFIX.length);if(!readOrFilter(value).length)return false;
+        const pending=engine.__qolOrPending,last=engine.filters?.at(-1);
+        if(pending?.value===value&&pending.prior&&last?.[0]===pending.prior[0]&&last[1]===pending.prior[1])engine.filters.pop();
+        engine.__qolOrPending=null;resetPokemonModes(engine);engine.__qolMoveNegate=false;
+        return pushFilterChip(engine,engine.typedSearch?.searchType==='move'?'mv-or':'or',value);
+    }
+    function pokemonOrMatches(search,original,row,species,value){
+        let preview;
+        return readOrFilter(value).some(([raw,target])=>{
+            const type=baseFilterType(raw);let matches;
+            if(type==='type'||type==='ability'||EFFECT_LABELS[type])preview??=pokemonChipView(search,species);
+            if(preview&&type==='type')matches=preview.types.some(t=>toID(t)===toID(target));
+            else if(preview?.abilities&&type==='ability')matches=Object.values(preview.abilities).some(a=>toID(a)===toID(target));
+            else matches=pokemonFilterMatches(search,original,row,preview&&EFFECT_LABELS[type]?{...species,types:preview.types}:species,type,target);
+            return isNegatedFilterType(raw)?!matches:!!matches;
+        });
+    }
+    function moveOrMatches(move,value,native){
+        return readOrFilter(value).some(([raw,target])=>{const type=baseFilterType(raw),match=type.startsWith('mv-')?!!MOVE_TOGGLES[type.slice(3)]?.test(move,native.search):native(type,target);return isNegatedFilterType(raw)?!match:!!match;});
+    }
+    function installOrSeparatorFix(){
+        if(document.__qolOrKeys)return;document.__qolOrKeys=true;
+        for(const kind of ['keydown','keypress','keyup'])document.addEventListener(kind,e=>{
+            const input=e.target;if(!(input instanceof HTMLInputElement)||! /^(pokemon|move[1-4])$/.test(input.name))return;
+            if(e.key!=='|'&&!(e.key===' '&&input.value.includes('|')))return;
+            e.preventDefault();e.stopImmediatePropagation();if(kind!=='keydown')return;
+            const start=input.selectionStart??input.value.length,end=input.selectionEnd??start;
+            input.value=input.value.slice(0,start)+e.key+input.value.slice(end);input.setSelectionRange(start+1,start+1);input.dispatchEvent(new Event('input',{bubbles:true}));
+        },true);
+    }
+
     function pokemonFind(engine, original, query) {
+        if(String(query).includes('|'))return runBypassTextSearch(engine,'or:'+String(query).toLowerCase(),query);
         // "into X" / "X into" (Cross Evolution / Frantic Fusions / Inheritance)
         const intoRows = intoSuggestions(engine, query);
         const fromSpecies = intoRows.length ? null : parseFromQuery(engine, query);
@@ -7350,6 +7715,7 @@
     }
 
     function pokemonTextSearch(engine, original, query) {
+        if(String(query).includes('|'))return orTextSearch(engine,query);
         if (getActiveMods().includes(MOD.CROSS_EVOLUTION) &&
             (engine.filters || []).some(([type]) => type === 'fulllist')) {
             // Full List must use the SAME command parser as standard Pokemon
@@ -7398,10 +7764,10 @@
             ]);
         }
         const poolFilters = (engine.filters || []).filter(([type]) =>
-            ['natdex', 'hackmons', 'ce', 'stage1', 'stage2', 'stage3'].includes(baseFilterType(type)));
+            ['natdex', 'hackmons', 'customgame', 'ce', 'stage1', 'stage2', 'stage3'].includes(baseFilterType(type)));
         const searchFilters = (engine.filters || []).filter(([type]) =>
-            ['natdex', 'hackmons', 'color', 'ce', 'stage1', 'stage2', 'stage3', 'move', 'ability',
-                'into', 'from', 'stone', 'type', 'weak', 'resists', 'neutral', 'realbulk']
+            ['natdex', 'hackmons', 'customgame', 'color', 'ce', 'stage1', 'stage2', 'stage3', 'move', 'ability',
+                'into', 'from', 'stone', 'type', 'weak', 'resists', 'neutral', 'realbulk', 'mega', 'or']
                 .includes(baseFilterType(type)));
         // Native textSearch bypasses getResults/filter. Keep pool membership
         // and legality in sync while typing as well as in the blank-query list.
@@ -7409,11 +7775,12 @@
             engine.typedSearch.getResults(engine.filters, null, false);
         }
         const nativeSearch = (text) => {
-            const rows = dropEmptyHeaders((original.call(engine, text) || []).filter((row) =>
+            const tcg=getActiveMods().includes(MOD.THE_CARD_GAME);
+            const rows = dropEmptyHeaders((original.call(engine, text) || []).filter(row=>!tcg||row[0]!=='type'||cardGameType(capitalize(row[1]))===capitalize(row[1])).filter((row) =>
                 row[0] !== 'pokemon' || !searchFilters.length || engine.typedSearch.filter(row, searchFilters)));
             // Typed searches bypass BattlePokemonSearch.getResults. Classify
             // server-banned species here too, instead of showing "Illegal".
-            return applyGodlyGiftLegality(engine.typedSearch, applyGenericBans(engine.typedSearch, rows));
+            return rows; // Final dispatch classifies after native instafilter buckets.
         };
         const raw = String(query || '').trim();
         const negated = raw.startsWith('!');
@@ -7469,7 +7836,7 @@
             return results;
         }
 
-        const typeChart = window.BattleTypeChart;
+        const typeChart=typeChartForMods(engine.dex,getActiveMods());
         if (!typeChart) {
             resetPokemonModes(engine);
             return original.call(engine, query);
@@ -7501,6 +7868,7 @@
     }
 
     function pokemonAddFilter(engine, original, entry) {
+        if(String(entry?.[1]).startsWith(OR_ROW_PREFIX))return addOrFilter(engine,entry);
         const rawValue = entry?.[1];
         const isStr = typeof rawValue === 'string';
         const color = colorRowName(rawValue);
@@ -7586,6 +7954,7 @@
     }
 
     function pokemonResultName(engine, original, result) {
+        if(String(result?.[1]).startsWith(OR_ROW_PREFIX))return orFilterLabel(result[1].slice(OR_ROW_PREFIX.length));
         const id = typeof result?.[1] === 'string' ? result[1] : '';
         const color = colorRowName(id);
         if (color) return `${engine.__qolNegateMode ? 'Not ' : ''}${color}`;
@@ -7646,7 +8015,6 @@
 
             const base = this.dex.species.get(species);
             const stoneRows = [];
-            const otherRows = [];
             for (const row of results) {
                 if (row[0] !== 'item') continue;
                 const item = this.dex.items.get(row[1]);
@@ -7656,7 +8024,7 @@
                 const stats = !isBlockedStonePreview(this, item.id) && isMnmStoneItem(this.dex, item)
                 ? computeModsBaseStats(mods, {dex: this.dex, set: tmp, room})
                 : null;
-                if (!stats) { otherRows.push({row}); continue; }
+                if (!stats) continue;
                 stoneRows.push({
                     row, stats,
                     types: (modifiedTypes(mods, this.dex, tmp) || base?.types || []).join('/'),
@@ -7679,7 +8047,14 @@
                 return (value(b) - value(a)) * order || byName(a, b);
             });
 
-            return stoneRows.concat(otherRows).map((e) => e.row);
+            // Sorting changes item order, not the section labels or notices.
+            const stoneIds = new Set(stoneRows.map((entry) => entry.row[1]));
+            const rest = dropEmptyHeaders(results.filter((row) =>
+                !(row[0] === 'item' && stoneIds.has(row[1])) &&
+                !(row[0] === 'header' && row[1] === 'Mix and Mega Items')));
+            return stoneRows.length
+                ? [['header', 'Mix and Mega Items'], ...stoneRows.map((entry) => entry.row), ...rest]
+                : rest;
         }
                    );
         return true;
@@ -7913,7 +8288,14 @@
                                                                patchEngineMethod(key, '__qolDispatch_' + key, (original) =>
                                                                                  function (...args) {
             const handler = ENGINE_SEARCH_HANDLERS[this.typedSearch?.searchType]?.[key];
-            return handler ? handler(this, original, ...args) : original.apply(this, args);
+            const result=handler ? handler(this, original, ...args) : original.apply(this, args);
+            // Some native text-search paths re-bucket rows after getResults.
+            // Classify the final array, once all dispatch handlers have finished.
+            if(key==='find'&&this.typedSearch?.searchType==='pokemon'&&Array.isArray(this.results)){
+                this.results=applyGodlyGiftLegality(this.typedSearch,applyGenericBans(this.typedSearch,this.results));
+                if(typeof this.getFirstResultIndex==='function')this.selection=this.getFirstResultIndex();
+            }
+            return result;
         }
                                                                                 )
                                                               ).every(Boolean);
@@ -8075,6 +8457,7 @@
             const typedSearch = this.engine?.typedSearch;
             const mods = typedSearch?.format ? modsForSearch(typedSearch) : getActiveMods();
             const call = (mon, err) => {
+                if (mon?.types && mods.includes(MOD.THE_CARD_GAME)) mon = {...mon, types: [...new Set(mon.types.map(cardGameType))]};
                 shown = mon;
                 const reason = this.engine?.typedSearch?.illegalReasons?.[mon?.id];
                 if (reason === 'Illegal' && !err) err = '<span class="col illegalcol"><em>Illegal</em></span>';
@@ -8083,6 +8466,16 @@
                 return original.call(this, mon, matchStart, matchLength, err, attrs);
             };
             const finish = (html) => {
+                const format = getActiveTeambuilderRoom()?.curTeam?.format || typedSearch?.format;
+                const bans = getMergedBansForFormat(format);
+                const nativeIds = Object.values(shown?.abilities || {}).map(toID);
+                html = html.replace(/(<span class="col (?:twoabilitycol|abilitycol)[^"]*">)([\s\S]*?)(<\/span>)/g, (all, open, content, close) => {
+                    return open + content.replace(/<\/?em>/g, '').split(/(<br\s*\/?>)/i).map(part => {
+                        const id = toID(part.replace(/<[^>]*>/g, ''));
+                        return id && abilityBanned(bans, id, nativeIds, isPokebilitiesFormat(format))
+                            ? '<span style="text-decoration:line-through;font-style:normal">' + part + '</span>' : part;
+                    }).join('') + close;
+                });
                 if (!shown?.baseStats) return html;
                 const bulk = hasRealBulk(this.engine);
                 if (mods.includes(MOD.NO_HOLDS_BARRED)) return noHoldsBarredSearchRow(html, shown.baseStats, bulk);
@@ -8265,6 +8658,13 @@
     function patchSearchRowText() {
         return patchMethod(window.BattleSearch?.prototype, 'renderRow', '__qolEffectivenessTypeNamePatched', (original) =>
                            function (row, type, matchStart, matchEnd, errorMessage, attrs) {
+            if(type==='ability'&&typeof row==='string'&&row.startsWith(OR_ROW_PREFIX)){
+                const text=BattleLog.escapeHTML(orFilterLabel(row.slice(OR_ROW_PREFIX.length)));
+                return original.call(this,'noability','ability',0,0,errorMessage,attrs)
+                    .replace(/<span class="col namecol">[\s\S]*?<\/span>/,()=>'<span class="col namecol" style="width:auto;min-width:120px;margin-right:12px">'+text+'</span>')
+                    .replace(/<span class="col abilitydesccol">[\s\S]*?<\/span>/,()=>FILTER_TAG_HTML)
+                    .replace(/data-entry="ability\|[^"]*"/,()=> 'data-entry="'+BattleLog.escapeHTML('ability|'+row)+'"');
+            }
             const search = this.engine?.typedSearch;
             const reason = search?.illegalReasons?.[row];
             if (type === search?.searchType && typeof errorMessage === 'string' &&
@@ -8321,6 +8721,7 @@
             .replace(/<span class="col abilitydesccol">[\s\S]*?<\/span>/, () => FILTER_TAG_HTML);
 
             const id = type === 'ability' && typeof row?.[1] === 'string' ? row[1] : '';
+            if(id.startsWith(OR_ROW_PREFIX))return renderLabelRow(orFilterLabel(id.slice(OR_ROW_PREFIX.length)));
             const dex = this.engine?.dex;
             const color = colorRowName(id);
             if (color && isMonoColorSearch(this.engine)) return renderLabelRow(`${color}`, this.engine?.__qolNegateMode ? 'Not ' : '');
@@ -8396,7 +8797,8 @@
                 const kind = baseFilterType(filter[0]);
                 let text = filter[1];
 
-                if (EFFECT_LABELS[kind]) {
+                if(kind==='or'||kind==='mv-or')text=BattleLog.escapeHTML(orFilterLabel(text));
+                else if (EFFECT_LABELS[kind]) {
                     text = EFFECT_LABELS[kind] + ' ' + text.charAt(0).toUpperCase() + text.slice(1);
                 } else if (kind === 'color') {
                     text = text;
@@ -9057,7 +9459,7 @@
         if (!godlyGiftReady(room) || !set || !Array.isArray(team) || !team.length) return null;
         const index = team.indexOf(set);
         if (index < 0 || index >= STATS.length) return null;
-        const godSet = findGodSet(room) || team[0];
+        const godSet = room.__qolDataPreviewGod || findGodSet(room) || team[0];
         const donor = godlyGiftStatDonor(room.curTeam.dex, godSet);
         if (!donor?.baseStats) return null;
         const stat = STATS[index];
@@ -9636,7 +10038,7 @@
             ['/eff | /effectiveness | /type | /matchup', 'Check type effectiveness.'],
             ['/cover | /coverage', 'Check type coverage.'],
             ['/statcalc', 'Calculate a Pokémon stat.'],
-            ['/stealteam | /steal [player]', 'Copy their team; sandbox copies include every complete set.'],
+            ['/stealteam | /steal [player]', 'Copy a team to the top; includes private own-team data and published open sheets.'],
             ['/smogonpage [format]', 'Find a format’s forum resources.'],
             ['/smogonpage set format | URL', 'Save a forum resource.'],
             ['/smogonpage unset format', 'Remove a saved forum resource.'],
@@ -9929,7 +10331,7 @@ function identifyLocalBench(battle,snapshot){
 
 // Data-only multiplayer protocol. No payload is evaluated as code or passed to
 // the application command dispatcher. Engine mutations stay in its Worker.
-const FC_VERSION='22.9.1',FC_PREFIX='[QOL-FC1]',FC_PREF='qol-fakechallenges-disabled';
+const FC_VERSION='22.15.9',FC_PREFIX='[QOL-FC1]',FC_PREF='qol-fakechallenges-disabled';
 function fcFormat(value){
  let text=String(value||'').trim();
  if(!text||text.length>12000||/[\r\n|\x00]/.test(text))throw Error('Enter a valid challenge code.');
@@ -10446,20 +10848,99 @@ function createFakeChallengeLink(state,s,wire,fail){
   },timer(on){return state.host?timer(side,on):wire({kind:'timer',on});},get sequence(){return seq;},get closed(){return dead;}};
 }
 
+// Authenticated relay inbox. Version lookups read the relay's connection metadata;
+// invitations use this inbox exclusively. Nothing here sends Showdown messages.
+function createScriptInbox(receive){
+ let socket=null,userid='',ready=null,resolveReady,rejectReady,retryAt=0,serial=0,connectTimer=null,lastError='The silent relay inbox is unavailable.';
+ const pending=new Map();
+ const current=()=>fcId(app.user?.get?.('userid')||app.user?.get?.('name'));
+ function fail(message){lastError=message;clearTimeout(connectTimer);retryAt=Date.now()+30000;rejectReady?.(Error(message));for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error(message));}pending.clear();}
+ function close(){const old=socket;socket=null;serial++;try{old?.close(1000);}catch{}fail('The silent relay inbox disconnected.');ready=null;userid='';}
+ function sync(){
+  const user=current(),connected=(app.socket||app.connection)?.readyState===1;
+  if(!user||app.user?.get?.('named')===false||!connected){if(socket)close();return Promise.reject(Error('Connect to Showdown with a username first.'));}
+  if(socket&&userid===user)return ready;
+  if(socket)close();if(Date.now()<retryAt)return Promise.reject(Error(lastError));
+  userid=user;const ticket=++serial;ready=new Promise((resolve,reject)=>{resolveReady=resolve;rejectReady=reject;});ready.catch(()=>{});
+  try{
+   const ws=socket=new WebSocket(fcRelayEndpoint()+'/inbox/v1');
+   connectTimer=setTimeout(()=>{if(ticket===serial){fail('The silent relay inbox did not respond.');try{ws.close();}catch{}}},30000);
+   ws.onmessage=async event=>{try{
+    if(ticket!==serial)return;
+    if(typeof event.data!=='string'||event.data.length>26000)throw Error('Invalid relay inbox packet.');
+    const packet=JSON.parse(event.data);
+    if(packet.type==='challenge'){
+     if(packet.keyid!==4||typeof packet.challenge!=='string'||!/^[a-f0-9]{256}$/.test(packet.challenge))throw Error('Invalid relay identity challenge.');
+     const response=await fetch(app.user.getActionPHP?.()||'/~~showdown/action.php',{method:'POST',credentials:'include',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({act:'getassertion',userid:user,challstr:'4|'+packet.challenge}),signal:AbortSignal.timeout(15000)});
+     const assertion=(await response.text()).trim();if(!response.ok||assertion.length>8192||!assertion.includes(';')||assertion.startsWith(';'))throw Error('Could not verify your Showdown login for silent connections.');
+     if(ticket===serial&&ws.readyState===1)ws.send(JSON.stringify({type:'auth',userid:user,version:FC_VERSION,name:String(app.user.get('name')||user),assertion}));return;
+    }
+    if(packet.type==='ready'){if(packet.protocol!==1||packet.userid!==user)throw Error('Incompatible silent relay inbox.');clearTimeout(connectTimer);resolveReady();return;}
+    if(packet.type==='signal'){
+     if(typeof packet.from!=='string'||!/^[a-z0-9]{1,18}$/.test(packet.from)||typeof packet.sid!=='string'||!/^[a-z0-9]{10,60}$/.test(packet.sid))throw Error('Invalid invitation source.');
+     receive(packet.from,packet.sid,fcDataCopy(packet.data),typeof packet.name==='string'&&packet.name.length<=30&&fcId(packet.name)===packet.from?packet.name:packet.from);return;
+    }
+    const request=pending.get(packet.id);if(!request)return;
+    pending.delete(packet.id);clearTimeout(request.timer);
+    if(packet.type==='error')request.reject(Error(String(packet.message||'Relay request failed.').slice(0,200)));
+    else if(packet.type==='result')request.resolve(fcDataCopy(packet.value));else request.reject(Error('Invalid relay reply.'));
+   }catch(error){if(ticket===serial){fail(error.message);try{ws.close();}catch{}}}};
+   ws.onerror=()=>{if(ticket===serial)fail('Could not connect to the silent relay inbox.');};
+   ws.onclose=()=>{if(ticket===serial){socket=null;fail('The silent relay inbox disconnected.');}};
+  }catch(error){socket=null;fail(error.message);}
+  return ready;
+ }
+ async function request(type,peer,extra={}){
+  await sync();if(pending.size>=8)throw Error('Wait for the pending relay requests.');
+  const id=fcNonce();return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pending.delete(id);reject(Error('The silent relay lookup timed out.'));},10000);pending.set(id,{resolve,reject,timer});try{socket.send(JSON.stringify({type,id,peer,...extra}));}catch(error){clearTimeout(timer);pending.delete(id);reject(error);}});
+ }
+ return {sync,lookup:peer=>request('version',peer),signal:(peer,sid,data)=>request('signal',peer,{sid,data}),close};
+}
+
 function createFakeChallenges(){
- const states=new Map(),pieces=new Map(),hellos=new Map();let sendChain=Promise.resolve(),receiveChain=Promise.resolve(),lastSend=0,inbox=0;
+ const states=new Map(),pieces=new Map(),hellos=new Map();let sendChain=Promise.resolve(),receiveChain=Promise.resolve(),lastSend=0;
  const me=()=>fcId(app.user?.get?.('userid')||app.user?.get?.('name'));
  const name=()=>String(app.user?.get?.('name')||me()).replace(/[|\r\n]/g,'').slice(0,30);
  const avatar=()=>String(app.user?.get?.('avatar')||app.user?.avatar||'1').replace(/[^a-z0-9-]/gi,'').slice(0,80)||'1';
  const disabled=()=>{try{return localStorage.getItem(FC_PREF)==='1';}catch{return false;}};
  const say=(message,room,error=true)=>{if(room?.add)room.add((error?'|error|':'|chatmsg|')+String(message).replace(/[\r\n|]/g,' '));else app.addPopupMessage?.(message);};
- async function signal(state,data){const promise=sendChain.then(async()=>{
-  const text=await fcEncode(data),id=fcNonce(),total=Math.ceil(text.length/850);if(total>106)throw Error('Connection description is too large.');
-  for(let i=0;i<total;i++){const socket=app.socket||app.connection;if(!socket||socket.readyState!==1)throw Error('Connect to Showdown to challenge another player.');const delay=Math.max(0,700-(Date.now()-lastSend));if(delay)await new Promise(resolve=>setTimeout(resolve,delay));socket.send('|/pm '+state.peer+', '+FC_PREFIX+state.sid+'.'+id+'.'+i+'.'+total+'.'+text.slice(i*850,(i+1)*850));lastSend=Date.now();}
- });sendChain=promise.catch(()=>{});return promise;}
+ const versionChecks=new Set();
+ function checkVersion(raw,room){
+  const peer=fcId(raw);
+  if(!peer||peer.length>18||/[\r\n|,]/.test(raw)){say('Use /versioncheck username, or /versioncheck in their PM.',room);return;}
+  if(peer===me()){say('Your script version is '+FC_VERSION+'.',room,false);return;}
+  if(versionChecks.has(peer)||versionChecks.size>=4){say('Wait for the pending version checks.',room,false);return;}
+  versionChecks.add(peer);say('Checking '+raw+"’s script version…",room,false);
+  inbox.lookup(peer).then(result=>{
+   const versions=result?.versions;
+   if(!Array.isArray(versions)||versions.length>512||versions.some(v=>typeof v!=='string'||!/^[a-z0-9][a-z0-9._+-]{0,63}$/i.test(v)))throw Error('Invalid version lookup response.');
+   say(versions.length?raw+' reports script version '+[...new Set(versions)].join(', ')+'.':'Unknown version for '+raw+'. No supported script inbox is connected; they may be offline or using an older script.',room,false);
+  }).catch(error=>say('Version check failed: '+error.message,room)).finally(()=>versionChecks.delete(peer));
+ }
+
+ const inbox=createScriptInbox((peer,sid,data,peerName)=>{
+  receiveChain=receiveChain.then(()=>packet(peer,sid,data,peerName)).catch(error=>{
+   const state=states.get(sid);if(state)end(state,error.message,true);say('Shared battle: '+error.message);
+  });
+ });
+ async function signal(state,data){return inbox.signal(state.peer,state.sid,data);}
  function wire(state,data){return state.peerLink?.open?state.peerLink.send(data):Promise.reject(Error('The battle relay connection is not open.'));}
  const home=app.rooms[''];let nativeData={challengesFrom:{},challengeTo:null},refreshing=false;
- function refresh(){if(!home.updateChallenges)return;refreshing=true;try{home.updateChallenges(nativeData);}finally{refreshing=false;}for(const state of states.values()){const pm=home.openPM(state.peerName||state.peer,true),host=pm?.[0]||pm,card=host?.querySelector?.('.challenge');if(card&&state.stage!=='playing'){card.dataset.qolFc=state.sid;state.card=card;}}}
+ function markChallengeCard(state,card){
+  card.dataset.qolFc=state.sid;state.card=card;
+  if(!state.host&&['invited','accepted','connecting'].includes(state.stage)){
+   const form=card.querySelector('form.battleform');
+   if(form){let heading=form.querySelector(':scope > p');if(!heading||heading.querySelector('label,button,input')){heading=document.createElement('p');form.prepend(heading);}heading.textContent=(state.peerName||state.peer)+' wants to battle!';}
+  }
+ }
+ function refresh(){
+  if(!home.updateChallenges)return;
+  // The native renderer iterates existing PM windows. Open the invitation's
+  // window first so its heading and controls render on the very first update.
+  for(const state of states.values())if(state.stage!=='playing')home.openPM(state.peerName||state.peer,true);
+  refreshing=true;try{home.updateChallenges(nativeData);}finally{refreshing=false;}
+  for(const state of states.values()){const pm=home.openPM(state.peerName||state.peer,true),host=pm?.[0]||pm,card=host?.querySelector?.('.challenge');if(card&&state.stage!=='playing')markChallengeCard(state,card);}
+ }
  patchMethod(home,'updateChallenges','__qolNativeSharedChallenges',original=>function(data){
   if(!refreshing)nativeData={...data,challengesFrom:{...(data.challengesFrom||{})},challengeTo:data.challengeTo?{...data.challengeTo}:null};
   const merged={...nativeData,challengesFrom:{...nativeData.challengesFrom}};
@@ -10484,7 +10965,7 @@ function createFakeChallenges(){
    home.challenge(state.peerName||state.peer,state.format);
   }else refresh();
   const opened=home.openPM(state.peerName||state.peer,true),host=opened?.[0]||opened;
-  state.card=host?.querySelector?.('.challenge');if(!state.card)throw Error('The native challenge interface is unavailable.');state.card.dataset.qolFc=state.sid;
+  state.card=host?.querySelector?.('.challenge');if(!state.card)throw Error('The native challenge interface is unavailable.');markChallengeCard(state,state.card);
   const button=state.card.querySelector('button[name=team]');if(button&&!window.BattleFormats?.[state.format.split('@@@')[0]]){button.disabled=false;button.textContent='Select a team';button.value='';}
  }
  function connect(state,host){
@@ -10537,7 +11018,7 @@ function createFakeChallenges(){
   }
  }
  async function packet(peer,sid,body,peerName=peer){
-  let state=states.get(sid);if(state&&state.peer!==peer)return;const data=await fcDecode(body);
+  let state=states.get(sid);if(state&&state.peer!==peer)return;const data=body;
   if(!state){
    if(data?.kind!=='hello')return;
    let features;try{features=fcPeerFeatures(data,false);}catch(error){await signal({sid,peer},{kind:'denied',reason:error.message});return;}
@@ -10549,16 +11030,9 @@ function createFakeChallenges(){
   }
   await receive(state,data,false);
  }
- function line(value){
-  const m=/^\|pm\|([^|]+)\|([^|]+)\|(.*)$/.exec(value);if(!m||!m[3].startsWith(FC_PREFIX))return false;
-  const from=fcId(m[1]),to=fcId(m[2]);if(from===me())return true;if(to!==me()||!from||app.ignore?.[from])return true;
-  const parts=/^([a-z0-9]{10,60})\.([a-z0-9]{10,60})\.(\d{1,3})\.(\d{1,3})\.([A-Za-z0-9+/=]{1,850})$/.exec(m[3].slice(FC_PREFIX.length));if(!parts)return true;
-  const [,sid,id,part,count,body]=parts,index=Number(part),total=Number(count);if(!total||total>106||index>=total)return true;
-  for(const [key,v]of pieces)if(Date.now()-v.time>45000)pieces.delete(key);
-  const key=from+':'+sid+':'+id;if(!pieces.has(key)){if(pieces.size>=16)return true;pieces.set(key,{time:Date.now(),total,parts:new Map()});}
-  const buffer=pieces.get(key);if(buffer.total!==total)return true;buffer.parts.set(index,body);
-  if(buffer.parts.size===total){pieces.delete(key);if(inbox>=16)return true;inbox++;const text=Array.from({length:total},(_,i)=>buffer.parts.get(i)).join('');receiveChain=receiveChain.then(()=>packet(from,sid,text,m[1].replace(/^[^a-z0-9]+/i,'').slice(0,30))).catch(error=>{const state=states.get(sid);if(state)end(state,error.message,true);say('Shared battle: '+error.message);}).finally(()=>{inbox--;});}return true;
- }
+ // Legacy PM envelopes are hidden but never answered. There is no PM
+ // fallback: clients without the authenticated inbox must update first.
+ function line(value){return /^\|pm\|[^|]+\|[^|]+\|/.test(value)&&value.split('|').slice(4).join('|').startsWith(FC_PREFIX);}
  const originalReceive=app.receive;app.receive=function(data,...args){if(typeof data!=='string'||data.startsWith('>'))return originalReceive.call(this,data,...args);const kept=data.split('\n').filter(value=>!line(value));if(kept.length)return originalReceive.call(this,kept.join('\n'),...args);};
  document.addEventListener('click',event=>{
   const button=event.target.closest?.('button'),card=button?.closest?.('[data-qol-fc]'),state=states.get(card?.dataset.qolFc);if(!state)return;
@@ -10573,6 +11047,7 @@ function createFakeChallenges(){
  },true);
  document.addEventListener('submit',event=>{if(event.target.closest?.('[data-qol-fc]')){event.preventDefault();event.stopImmediatePropagation();}},true);
  function command(text,room){
+  const version=/^\/versioncheck(?:\s+([\s\S]*))?$/i.exec(text);if(version){checkVersion((version[1]||'').trim(),room);return true;}
   const toggle=/^\/(enable|disable)\s+fakechallenges\s*$/i.exec(text);if(toggle){try{localStorage.setItem(FC_PREF,toggle[1].toLowerCase()==='disable'?'1':'0');}catch{say('Could not save this preference.',room);return true;}if(disabled())for(const state of [...states.values()])if(!state.link)end(state,'Fake challenges disabled.',true);say('Fake challenges '+(disabled()?'disabled.':'enabled.'),room,false);return true;}
   if(/^\/hacks?\s*$/i.test(text)){const s=localBattleSession;if(!s||s.stopped){say('Use /hacks in a local battle.',room);return true;}s.setHackEnabled(!s.hackEnabled);return true;}
   const match=/^\/fakechallenge(?:\s+([\s\S]*))?$/i.exec(text);if(!match)return false;
@@ -10587,13 +11062,14 @@ function createFakeChallenges(){
    states.set(state.sid,state);try{nativeCard(state);}catch(error){states.delete(state.sid);throw error;}
   }catch(error){say(error.message,room);}return true;
  }
- return {command,line,states,disabled};
+ return {command,line,states,disabled,syncInbox:()=>inbox.sync().catch(()=>{})};
 }
 
 let fakeChallengeManager=null;
 function patchFakeChallenges(){
  if(!window.app?.send||!app.receive)return false;
  if(!fakeChallengeManager)fakeChallengeManager=createFakeChallenges();
+ fakeChallengeManager.syncInbox();
  return patchMethod(app,'send','__qolFakeChallengeCommands',original=>function(data,...rest){
   if(typeof data!=='string')return original.call(this,data,...rest);
   const route=line=>{
@@ -10603,7 +11079,7 @@ function patchFakeChallenges(){
    let room=this.rooms?.[id]||this.curRoom;
    // Native PM submission wraps each input line before it reaches app.send.
    const pm=/^\/(?:pm|msg|whisper|w)\s+([^,\n]+),\s*([\s\S]*)$/i.exec(text);
-   if(pm){text=pm[2];const peer=fcId(pm[1]);room={add:message=>{
+   if(pm){text=pm[2];if(/^\/versioncheck\s*$/i.test(text))text='/versioncheck '+pm[1].trim();const peer=fcId(pm[1]);room={add:message=>{
     const opened=this.rooms?.['']?.openPM?.(peer,true),host=opened?.[0]||opened,log=host?.querySelector?.('.pm-log .inner');
     if(!log){this.addPopupMessage?.(message.replace(/^\|(?:error|chatmsg)\|/,''));return;}
     const entry=document.createElement('div');entry.className=message.startsWith('|error|')?'message-error':'chat';entry.textContent=message.replace(/^\|(?:error|chatmsg)\|/,'');log.append(entry);
@@ -12247,6 +12723,13 @@ let importPopupClass = null;
         const saved=new Set(savedCustomFormats());for(const [key,format]of Object.entries(formats))if(isImportedFormatEntry(key,format)&&!(format.__qolSavedFormat&&format.section==='Imported Formats'&&saved.has(key)))delete formats[key];
     }
     function installNativeCustomFormats() {
+        const formats = window.BattleFormats;
+        if (formats) for (const [id, name] of [['gen9bonustype', 'Bonus Type'], ['gen9thecardgame', 'The Card Game'], ['gen9typesplit', 'Type Split'], ['gen9customgame', 'Custom Game']]) {
+            if (!formats[id]) formats[id] = {...formats.gen9ou, id, name: '[Gen 9] ' + name,
+                section: 'Other Metagames', searchShow: false, challengeShow: false,
+                isTeambuilderFormat: true, teambuilderFormat: id, mod: 'gen9', effectType: 'Format'};
+            formats[id].isTeambuilderFormat = true;
+        }
         removeInjectedFormatEntries();
         const proto=window.FormatPopup?.prototype,log=window.BattleLog;
         if(!proto?.renderFormats||!log)return;
@@ -13122,6 +13605,17 @@ let importPopupClass = null;
     // Mega, and Scalemons. These extra switches update each side's stats and
     // types before calculation, without mutating shared Pokedex data.
     const CALC_OM_OPTIONS = [
+        ['thecardgame','The Card Game','Use the 10-type chart and Showdown TCG mechanics.'],
+        ['typesplit','Type Split','Determine move category from its final type.'],
+        ['crossevolution','Cross Evolution','Inherit the evolution delta of a selected evolution target.'],
+        ['inverse','Inverse','Invert type matchups.'],
+        ['bonustype','Bonus Type','Add the selected Tera type to the original typing.'],
+        ['fullpotential','Full Potential','Use the highest modified non-HP stat to attack.'],
+        ['noholdsbarred','No Holds Barred!','Combine offensive and defensive calculated stats.'],
+        ['passiveaggressive','Passive Aggressive','Type passive effects by their source.'],
+        ['fortemons','Fortemons','Hold an attacking move to inherit its effects.'],
+        ['sharingiscaring','Sharing is Caring','Share unique items from living teammates.'],
+        ['teraoverride','Tera Override','Use Tera type for type-referencing mechanics.'],
         ['pokebilities', 'Pokébilities', 'All native abilities plus the selected ability are active together.'],
         ['badnboosted', 'Bad N Boosted', 'Doubles each base stat that is 70 or lower.'],
         ['camomons', 'Camomons', 'Uses the types of the first two selected moves.'],
@@ -13136,15 +13630,294 @@ let importPopupClass = null;
         ['sharedpower', 'Shared Power', 'Each Pokémon also has the abilities listed under Team abilities.'],
     ];
 
-    let calcOmMode = '';
+    const calcOmModes = new Set();
+    const calcOmHas = (mode) => calcOmModes.has(mode);
+    const calcOmOrdered = () => CALC_OM_OPTIONS.map(([id]) => id).filter(calcOmHas);
+    let calcOmNativeBaseline = null;
+    const calcOmFormModes = () => calcOmOrdered().filter(id => !CALC_OM_ABILITY_MODES.has(id) && !['thecardgame','typesplit','revelationmons','categoryswap','inverse','bonustype','fullpotential','noholdsbarred','passiveaggressive','fortemons','sharingiscaring','teraoverride'].includes(id)).sort((a,b)=>({godlygift:3,camomons:2,badnboosted:2,flipped:2,'350cup':2,scalemons:1,natureswap:-1}[b]||0)-({godlygift:3,camomons:2,badnboosted:2,flipped:2,'350cup':2,scalemons:1,natureswap:-1}[a]||0));
     let calcOmOverflow = true;
-    const calcOmSelected = () => calcOmMode;
+    const calcOmSelected = () => calcOmHas('pokebilities') ? 'pokebilities' : calcOmHas('sharedpower') ? 'sharedpower' : calcOmOrdered()[0] || '';
 
     // ====================================================================
     // Prepare both Pokémon and ability-specific field/move behavior before damage.
     // ====================================================================
     // Pokébilities / Shared Power core
     // ====================================================================
+
+/* Zero-defense fallback adapted from smogon/damage-calc.
+The MIT License (MIT)
+
+Copyright (c) 2013-2025 Honko and other contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+*/
+function calcOmZeroDefenseEngine(e){const{Result:a,Stats:t,toID:i}=e,s={"Electric Seed":"def","Grassy Seed":"def","Misty Seed":"spd","Psychic Seed":"spd"};function r(e){switch(e){case"Draco Plate":
+case"Dragon Fang":return"Dragon";case"Dread Plate":case"Black Glasses":return"Dark";case"Earth Plate":case"Soft Sand":return"Ground";case"Fist Plate":case"Black Belt":return"Fighting"
+;case"Flame Plate":case"Charcoal":return"Fire";case"Icicle Plate":case"Never-Melt Ice":return"Ice";case"Insect Plate":case"Silver Powder":return"Bug";case"Iron Plate":case"Metal Coat":return"Steel"
+;case"Meadow Plate":case"Rose Incense":case"Miracle Seed":return"Grass";case"Mind Plate":case"Odd Incense":case"Twisted Spoon":return"Psychic";case"Fairy Feather":case"Pixie Plate":return"Fairy"
+;case"Sky Plate":case"Sharp Beak":return"Flying";case"Splash Plate":case"Sea Incense":case"Wave Incense":case"Mystic Water":return"Water";case"Spooky Plate":case"Spell Tag":return"Ghost"
+;case"Stone Plate":case"Rock Incense":case"Hard Stone":return"Rock";case"Toxic Plate":case"Poison Barb":return"Poison";case"Zap Plate":case"Magnet":return"Electric";case"Silk Scarf":case"Pink Bow":
+case"Polkadot Bow":return"Normal";default:return}}
+const n=new Set(["TR24","TR28","TR34","TR39","TR53","TR55","TR64","TR66","TR72","TR73"]),l=new Set(["Hard Stone","Room Service","Claw Fossil","Dome Fossil","Helix Fossil","Old Amber","Root Fossil","Armor Fossil","Old Amber","Fossilized Bird","Fossilized Dino","Fossilized Drake","Fossilized Fish","Plume Fossil","Jaw Fossil","Cover Fossil","Sail Fossil","Rare Bone","Skull Fossil","TR10","TR31","TR75"]),o=new Set(["Deep Sea Tooth","Thick Club","TR02","TR04","TR05","TR08","TR11","TR22","TR35","TR42","TR45","TR50","TR61","TR65","TR67","TR86","TR90","TR96"]),h=new Set(["TR01","TR41","TR62","TR93","TR97","TR98"]),c=new Set(["Assault Vest","Blunder Policy","Chipped Pot","Cracked Pot","Heavy-Duty Boots","Weakness Policy","Quick Claw","Dawn Stone","Dusk Stone","Electirizer","Magmarizer","Oval Stone","Protector","Sachet","Whipped Dream","Razor Claw","Shiny Stone","TR16","TR18","TR19","TR25","TR32","TR33","TR47","TR56","TR57","TR58","TR59","TR60","TR63","TR69","TR70","TR74","TR84","TR87","TR92","TR95","TR99"]),y=new Set(["Poison Barb","Dragon Fang","Power Anklet","Power Band","Power Belt","Power Bracer","Power Lens","Power Weight"]),d=new Set(["Adamant Orb","Damp Rock","Heat Rock","Leek","Lustrous Orb","Macho Brace","Rocky Helmet","Stick","Utility Umbrella","Terrain Extender"]),u=new Set(["Absorb Bulb","Black Belt","Black Sludge","Black Glasses","Cell Battery","Charcoal","Deep Sea Scale","Flame Orb","King's Rock","Life Orb","Light Ball","Light Clay","Magnet","Metal Coat","Miracle Seed","Mystic Water","Never-Melt Ice","Razor Fang","Scope Lens","Soul Dew","Spell Tag","Sweet Apple","Tart Apple","Throat Spray","Toxic Orb","Twisted Spoon","Dragon Scale","Energy Powder","Fire Stone","Leaf Stone","Moon Stone","Sun Stone","Thunder Stone","Up-Grade","Water Stone","Berry Juice","Black Sludge","Prism Scale","Ice Stone","Gold Bottle Cap","Luminous Moss","Eject Button","Snowball","Bottle Cap"]),m=new Set(["Air Balloon","Berry Sweet","Choice Band","Choice Scarf","Choice Specs","Clover Sweet","Destiny Knot","Electric Seed","Expert Belt","Flower Sweet","Focus Band","Focus Sash","Full Incense","Grassy Seed","Lagging Tail","Lax Incense","Leftovers","Love Sweet","Mental Herb","Metal Powder","Mint Berry","Miracle Berry","Misty Seed","Muscle Band","Power Herb","Psychic Seed","Odd Incense","Quick Powder","Reaper Cloth","Red Card","Ribbon Sweet","Ring Target","Rock Incense","Rose Incense","Sea Incense","Shed Shell","Silk Scarf","Silver Powder","Smooth Rock","Soft Sand","Soothe Bell","Star Sweet","Strawberry Sweet","Wave Incense","White Herb","Wide Lens","Wise Glasses","Zoom Lens","Silver Powder","Power Herb","TR00","TR07","TR12","TR13","TR14","TR17","TR20","TR21","TR23","TR26","TR27","TR29","TR30","TR37","TR38","TR40","TR44","TR46","TR48","TR49","TR51","TR52","TR54","TR68","TR76","TR77","TR79","TR80","TR83","TR85","TR88","TR91"])
+;function b(e,a){const t=e.items.get(i(a))?.naturalGift;return t?{t:t.type,p:t.basePower}:{t:"Normal",p:1}}
+const p=["Macho Brace","Power Anklet","Power Band","Power Belt","Power Bracer","Power Lens","Power Weight"];function S(e,a){
+return a.isGravity||e.hasItem("Iron Ball")||!e.hasType("Flying")&&!e.hasAbility("Levitate","Eelevate")&&!e.hasItem("Air Balloon")}function f(e,a,t){if(t&&(1===t.num||2===t.num)){if(a>=0){
+const t=[1,1.5,2,2.5,3,3.5,4];e=Math.floor(e*t[a])}else{const t=[100,66,50,40,33,28,25];e=Math.floor(e*t[-a]/100)}return Math.min(999,Math.max(1,e))}
+const i=[[2,8],[2,7],[2,6],[2,5],[2,4],[2,3],[2,2],[3,2],[4,2],[5,2],[6,2],[7,2],[8,2]];return e=j(e*i[6+a][0]),Math.floor(e/i[6+a][1])}function A(e,a,t,i,...s){
+const r=[[a,i.attackerSide],[t,i.defenderSide]];for(const[a,t]of r)for(const r of s)"spe"===r?a.stats.spe=g(e,a,i,t):a.stats[r]=f(a.rawStats[r],a.boosts[r],e)}function g(e,a,t,i){
+const s=t.weather||"",r=t.terrain;let n=f(a.rawStats.spe,a.boosts.spe,e);const l=[];return i.isTailwind&&l.push(8192),
+a.hasAbility("Unburden")&&a.abilityOn||a.hasAbility("Chlorophyll")&&s.includes("Sun")||a.hasAbility("Sand Rush")&&"Sand"===s||a.hasAbility("Swift Swim")&&s.includes("Rain")||a.hasAbility("Slush Rush")&&["Hail","Snow"].includes(s)||a.hasAbility("Surge Surfer")&&"Electric"===r?l.push(8192):a.hasAbility("Quick Feet")&&a.status?l.push(6144):a.hasAbility("Slow Start")&&a.abilityOn?l.push(2048):E(a,t)&&"spe"===x(a,e)&&l.push(6144),
+a.hasAbility("Unburden")&&a.abilityOn||(a.hasItem("Choice Scarf")?l.push(6144):a.hasItem("Iron Ball",...p)?l.push(2048):a.hasItem("Quick Powder")&&a.named("Ditto")&&l.push(8192)),
+n=Q(Z(n*O(l,410,131172)/4096)),a.hasStatus("par")&&!a.hasAbility("Quick Feet")&&(n=Math.floor(Q(n*(e.num>=7||0===e.num?50:25))/100)),n=Math.min(e.num<=2?999:1e4,n),Math.max(0,n)}
+function T(e,a,t,s,r,n){if(s&&"Ghost"===t&&a.hasType("Normal","Fighting"))return 1;if(r&&"Flying"===t&&a.hasType("Ground"))return 1;if(a.named("Freeze-Dry")&&"Water"===t)return 2
+;if(a.named("Nihil Light")&&"Fairy"===t)return 1;{let s=e.types.get(i(a.type)).effectiveness[t];return 0===s&&n&&(s=1),a.named("Flying Press")&&(s*=e.types.get("flying").effectiveness[t]),s}}
+function k(e,a){e.hasAbility("Air Lock","Cloud Nine")&&(a.weather=void 0)}function P(e,a){e.hasAbility("Teraform Zero")&&e.abilityOn&&(a.weather=void 0,a.terrain=void 0)}function B(e,a){
+if(e.hasAbility("Forecast")&&e.named("Castform"))switch(a){case"Sun":case"Harsh Sunshine":e.types=["Fire"];break;case"Rain":case"Heavy Rain":e.types=["Water"];break;case"Hail":case"Snow":
+e.types=["Ice"];break;default:e.types=["Normal"]}}function R(e,a){4===e.gen.num&&e.hasItem("Iron Ball")||(e.hasAbility("Klutz")&&!p.includes(e.item)||a)&&(e.disabledItem=e.item,e.item="")}
+function w(e,a,t){a&&([e.rawStats.atk,e.rawStats.def]=[e.rawStats.def,e.rawStats.atk]),t&&([e.rawStats.def,e.rawStats.spd]=[e.rawStats.spd,e.rawStats.def])}function M(e,a,t){
+const i=t.hasAbility("Clear Body","White Smoke","Hyper Cutter","Full Metal Body")||(e.num>=8||0===e.num)&&t.hasAbility("Inner Focus","Own Tempo","Oblivious","Scrappy")||t.hasItem("Clear Amulet")
+;a.hasAbility("Intimidate")&&a.abilityOn&&!i&&(t.hasAbility("Contrary","Defiant","Guard Dog")?t.boosts.atk=Math.min(6,t.boosts.atk+1):t.hasAbility("Simple")?t.boosts.atk=Math.max(-6,t.boosts.atk-2):t.boosts.atk=Math.max(-6,t.boosts.atk-1),
+t.hasAbility("Competitive")&&(t.boosts.spa=Math.min(6,t.boosts.spa+2)))}function F(e,a,t){if(e.hasAbility("Download")){let i=a.stats.def,s=a.stats.spd;t&&([i,s]=[s,i]),
+s<=i?e.boosts.spa=Math.min(6,e.boosts.spa+1):e.boosts.atk=Math.min(6,e.boosts.atk+1)}}function v(e,a){
+e.hasAbility("Intrepid Sword")&&(8===a.num||e.abilityOn)&&(e.boosts.atk=Math.min(6,e.boosts.atk+1))}function I(e,a){
+e.hasAbility("Dauntless Shield")&&(8===a.num||e.abilityOn)&&(e.boosts.def=Math.min(6,e.boosts.def+1))}function G(e,a){
+e.hasAbility("Wind Rider")&&a.isTailwind&&(e.boosts.atk=Math.min(6,e.boosts.atk+1))}function W(e,a){if(!(a.num<9))switch(e.ability){case"Embody Aspect (Cornerstone)":
+e.boosts.def=Math.min(6,e.boosts.def+1);break;case"Embody Aspect (Hearthflame)":e.boosts.atk=Math.min(6,e.boosts.atk+1);break;case"Embody Aspect (Teal)":e.boosts.spe=Math.min(6,e.boosts.spe+1);break
+;case"Embody Aspect (Wellspring)":e.boosts.spd=Math.min(6,e.boosts.spd+1)}}function D(e,a){e.hasAbility("Infiltrator")&&(a.isReflect=!1,a.isLightScreen=!1,a.isAuroraVeil=!1)}function H(e,a){
+if(e.item&&a.terrain&&e.item.includes("Seed")){const t=e.item.substring(0,e.item.indexOf(" "))
+;a.hasTerrain(t)&&("Grassy"===t||"Electric"===t?e.boosts.def=e.hasAbility("Contrary")?Math.max(-6,e.boosts.def-1):Math.min(6,e.boosts.def+1):e.boosts.spd=e.hasAbility("Contrary")?Math.max(-6,e.boosts.spd-1):Math.min(6,e.boosts.spd+1),
+e.item="")}}function C(e,a,t,i,s,r,n=!1,l=!1){i.named("Gyro Ball","Electro Ball")&&t.hasAbility("Gooey","Tangling Hair")?a.hasItem("White Herb")&&!n?(r.attackerItem=a.item,
+n=!0):(a.boosts.spe=Math.max(a.boosts.spe-1,-6),a.stats.spe=g(e,a,s,s.attackerSide),r.defenderAbility=t.ability):i.named("Power-Up Punch")&&(a.boosts.atk=Math.min(a.boosts.atk+1,6),
+a.stats.atk=f(a.rawStats.atk,a.boosts.atk,e));const o=a.hasAbility("Simple")?2:1,h=t.hasAbility("Simple")?2:1
+;if(!l&&t.hasItem("Luminous Moss")&&i.hasType("Water")||t.hasItem("Maranga Berry")&&"Special"===i.category||t.hasItem("Kee Berry")&&"Physical"===i.category){const i=t.hasItem("Kee Berry")?"def":"spd"
+;a.hasAbility("Unaware")?r.attackerAbility=a.ability:(t.hasAbility("Contrary")?(r.defenderAbility=t.ability,t.hasItem("White Herb")&&!l?(r.defenderItem=t.item,
+l=!0):t.boosts[i]=Math.max(-6,t.boosts[i]-h)):t.boosts[i]=Math.min(6,t.boosts[i]+h),2===h&&(r.defenderAbility=t.ability),t.stats[i]=f(t.rawStats[i],t.boosts[i],e),r.defenderItem=t.item,l=!0)}
+if(t.hasAbility("Seed Sower")&&(s.terrain="Grassy"),t.hasAbility("Sand Spit")&&(s.weather="Sand"),
+t.hasAbility("Stamina")?a.hasAbility("Unaware")?r.attackerAbility=a.ability:(t.boosts.def=Math.min(t.boosts.def+1,6),t.stats.def=f(t.rawStats.def,t.boosts.def,e),
+r.defenderAbility=t.ability):t.hasAbility("Water Compaction")&&i.hasType("Water")?a.hasAbility("Unaware")?r.attackerAbility=a.ability:(t.boosts.def=Math.min(t.boosts.def+2,6),
+t.stats.def=f(t.rawStats.def,t.boosts.def,e),
+r.defenderAbility=t.ability):t.hasAbility("Weak Armor")&&(a.hasAbility("Unaware")?r.attackerAbility=a.ability:(t.hasItem("White Herb")&&!l&&0===t.boosts.def?(r.defenderItem=t.item,
+l=!0):(t.boosts.def=Math.max(t.boosts.def-1,-6),t.stats.def=f(t.rawStats.def,t.boosts.def,e)),r.defenderAbility=t.ability),t.boosts.spe=Math.min(t.boosts.spe+2,6),t.stats.spe=g(e,t,s,s.defenderSide)),
+i.dropsStats)if(a.hasAbility("Unaware"))r.attackerAbility=a.ability;else{const s="Special"===i.category?"spa":"atk";let l=a.boosts[s];a.hasAbility("Contrary")?(l=Math.min(6,l+i.dropsStats),
+r.attackerAbility=a.ability):l=Math.max(-6,l-i.dropsStats*o),2===o&&(r.attackerAbility=a.ability),a.hasItem("White Herb")&&a.boosts[s]<0&&!n&&(l+=i.dropsStats*o,r.attackerItem=a.item,n=!0),
+a.boosts[s]=l,a.stats[s]=f(a.rawStats[s],t.boosts[s],e)}if(t.hasAbility("Mummy","Wandering Spirit","Lingering Aroma")&&i.flags.contact){const e=a.ability;a.ability=t.ability,
+r.attackerAbility&&(r.defenderAbility=t.ability),t.hasAbility("Wandering Spirit")&&(t.ability=e)}return[n,l]}function O(e,a,t){let i=4096;for(const a of e)4096!==a&&(i=i*a+2048>>12)
+;return Math.max(Math.min(i,t),a)}function x(e,a){if(e.boostedStat&&"auto"!==e.boostedStat)return e.boostedStat;let t="atk"
+;for(const i of["def","spa","spd","spe"])f(e.rawStats[i],e.boosts[i],a)>f(e.rawStats[t],e.boosts[t],a)&&(t=i);return t}function E(e,a){if(!e.boostedStat)return!1;const t=a.weather||"",i=a.terrain
+;return e.hasAbility("Protosynthesis")&&(t.includes("Sun")||e.hasItem("Booster Energy"))||e.hasAbility("Quark Drive")&&("Electric"===i||e.hasItem("Booster Energy"))||"auto"!==e.boostedStat}
+function L(e,a,t,i,s,r,n){let l=Math.floor(Q(e*(85+a))/100);return 4096!==s&&(l=Q(l*s)/4096),l=Math.floor(Q(Z(l)*t)),i&&(l=Math.floor(l/2)),n&&(l=Z(Q(1024*l)/4096)),j(Z(Math.max(1,Q(l*r)/4096)))}
+function N(e,a,t){let i=10*e.weightkg;const s=e.hasAbility("Heavy Metal")?2:e.hasAbility("Light Metal")?.5:1;return 1!==s&&(i=Math.max(Math.trunc(i*s),1),a[`${t}Ability`]=e.ability),
+e.hasItem("Float Stone")&&(i=Math.max(Math.trunc(.5*i),1),a[`${t}Item`]=e.item),i/10}function U(e,a,t){let i=4096
+;e.hasOriginalType(a.type)?i+=2048:e.hasAbility("Protean","Libero")&&!e.teraType&&(i+=2048,t.attackerAbility=e.ability);const s=e.teraType;return s===a.type&&"Stellar"!==s&&(i+=2048,t.attackerTera=s),
+e.hasAbility("Adaptability")&&e.hasType(a.type)&&(i+=s&&e.hasOriginalType(s)?1024:2048,t.attackerAbility=e.ability),i}function V(e,a,t=1,i=0){
+return"Stellar"===e.teraType&&(a.isStellarFirstUse&&0===i||e.named("Terapagos-Stellar"))&&(e.hasOriginalType(a.type)?t+=2048:t=4915),t}function z(e,a){let t=0
+;const i=1===e.num?["atk","def","spa","spe"]:["atk","def","spa","spd","spe"];for(const e of i){const i=a[e];i&&i>0&&(t+=i)}return t}function K(e,a,s,r,n){const l=s
+;n&&("def"===s?s="spd":"spd"===s&&(s="def")),r&&("atk"===s?s="def":"def"===s&&(s="atk"));const o=e.natures.get(i(a.nature))
+;let h=a.evs[s]+("hp"===s||o.plus===o.minus?"":o.plus===s?"+":o.minus===s?"-":"")+" "+t.displayStat(l);s!==l&&(h+=" ("+t.displayStat(s)+")");const c=a.ivs[s];return 31!==c&&(h+=` ${c} IVs`),h}
+function Z(e){return e%1>.5?Math.ceil(e):Math.floor(e)}function j(e){return e>65535?e%65536:e}function Q(e){return e>4294967295?e%4294967296:e}function $(e,a,t,s,p,f,A,g=1){
+const k=a.stats.spe>t.stats.spe?"first":"last";let P;switch(s.name){case"Payback":P=s.bp*("last"===k?2:1),A.moveBP=P;break;case"Bolt Beak":case"Fishious Rend":P=s.bp*("last"!==k?2:1),A.moveBP=P;break
+;case"Pursuit":const i="out"===p.defenderSide.isSwitching;P=s.bp*(i?2:1),i&&(A.isSwitching="out"),A.moveBP=P;break;case"Electro Ball":const r=Math.floor(a.stats.spe/t.stats.spe)
+;P=r>=4?150:r>=3?120:r>=2?80:r>=1?60:40,0===t.stats.spe&&(P=40),A.moveBP=P;break;case"Gyro Ball":P=Math.min(150,Math.floor(25*t.stats.spe/a.stats.spe)+1),0===a.stats.spe&&(P=1),A.moveBP=P;break
+;case"Punishment":P=Math.min(200,60+20*z(e,t.boosts)),A.moveBP=P;break;case"Low Kick":case"Grass Knot":const f=N(t,A,"defender");P=f>=200?120:f>=100?100:f>=50?80:f>=25?60:f>=10?40:20,A.moveBP=P;break
+;case"Hex":case"Infernal Parade":P=s.bp*(t.status||t.hasAbility("Comatose")?2:1),A.moveBP=P;break;case"Barb Barrage":P=s.bp*(t.hasStatus("psn","tox")?2:1),A.moveBP=P;break;case"Heavy Slam":
+case"Heat Crash":const T=N(a,A,"attacker")/N(t,A,"defender");P=T>=5?120:T>=4?100:T>=3?80:T>=2?60:40,A.moveBP=P;break;case"Stored Power":case"Power Trip":P=20+20*z(e,a.boosts),A.moveBP=P;break
+;case"Acrobatics":P=s.bp*(a.hasItem("Flying Gem")||!a.item||E(a,p)&&a.hasItem("Booster Energy")?2:1),A.moveBP=P;break;case"Assurance":P=s.bp*(t.hasAbility("Parental Bond (Child)")?2:1);break
+;case"Wake-Up Slap":P=s.bp*(t.hasStatus("slp")||t.hasAbility("Comatose")?2:1),A.moveBP=P;break;case"Smelling Salts":P=s.bp*(t.hasStatus("par")?2:1),A.moveBP=P;break;case"Weather Ball":
+const B=p.hasWeather("Strong Winds"),R=a.hasAbility("Mega Sol");P=s.bp*(p.weather&&!B||R?2:1),p.hasWeather("Sun","Harsh Sunshine","Rain","Heavy Rain")&&a.hasItem("Utility Umbrella")&&!R&&(P=s.bp),
+A.moveBP=P;break;case"Terrain Pulse":P=s.bp*(S(a,p)&&p.terrain?2:1),A.moveBP=P;break;case"Rising Voltage":P=s.bp*(S(t,p)&&p.hasTerrain("Electric")?2:1),A.moveBP=P;break;case"Psyblade":
+P=s.bp*(p.hasTerrain("Electric")?1.5:1),p.hasTerrain("Electric")&&(A.moveBP=P,A.terrain=p.terrain);break;case"Fling":P=function(e,a=9){
+return e?"Big Nugget"===e&&a<=7?30:["Big Nugget","Iron Ball","TR43","TR71"].includes(e)?130:n.has(e)?85:["TR03","TR06","TR09","TR15","TR89"].includes(e)?110:l.has(e)?100:["TR36","TR78","TR81","TR94"].includes(e)?95:e.includes("Plate")||o.has(e)?90:h.has(e)?85:c.has(e)?80:y.has(e)?70:d.has(e)?60:["Eject Pack","Sharp Beak","Dubious Disc"].includes(e)?50:["Icy Rock","Eviolite","Lucky Punch"].includes(e)?40:u.has(e)?30:["TR82","Pretty Feather"].includes(e)?20:e.includes("Berry")||m.has(e)?10:0:0
+}(a.item,e.num),A.moveBP=P,A.attackerItem=a.item;break;case"Dragon Energy":case"Eruption":case"Water Spout":P=Math.max(1,Math.floor(150*a.curHP()/a.maxHP())),A.moveBP=P;break;case"Flail":
+case"Reversal":const w=Math.floor(48*a.curHP()/a.maxHP());P=w<=1?200:w<=4?150:w<=9?100:w<=16?80:w<=32?40:20,A.moveBP=P;break;case"Natural Gift":a.item?.endsWith("Berry")?(P=b(e,a.item).p,
+A.attackerItem=a.item,A.moveBP=s.bp):P=s.bp;break;case"Nature Power":if(s.category="Special",s.secondaries=!0,a.hasAbility("Prankster")&&t.types.includes("Dark")){P=0,A.moveName="Nature Power",
+A.attackerAbility="Prankster";break}switch(p.terrain){case"Electric":P=90,A.moveName="Thunderbolt";break;case"Grassy":P=90,A.moveName="Energy Ball";break;case"Misty":P=95,A.moveName="Moonblast";break
+;case"Psychic":a.hasAbility("Prankster")&&S(t,p)?(P=0,A.attackerAbility="Prankster"):(P=90,A.moveName="Psychic");break;default:P=80,A.moveName="Tri Attack"}break;case"Water Shuriken":
+P=a.named("Greninja-Ash")&&a.hasAbility("Battle Bond")?20:15,A.moveBP=P;break;case"Triple Axel":P=20*g,A.moveBP=2===s.hits?60:3===s.hits?120:20;break;case"Triple Kick":P=10*g,
+A.moveBP=2===s.hits?30:3===s.hits?60:10;break;case"Crush Grip":case"Wring Out":P=100*Math.floor(4096*t.curHP()/t.maxHP()),P=Math.floor(Math.floor((120*P+2048-1)/4096)/100)||1,A.moveBP=P;break
+;case"Hard Press":P=100*Math.floor(4096*t.curHP()/t.maxHP()),P=Math.floor(Math.floor((100*P+2048-1)/4096)/100)||1,A.moveBP=P;break;case"Tera Blast":P="Stellar"===a.teraType?100:80,A.moveBP=P;break
+;default:P=s.bp}if(0===P)return 0
+;(s.named("Breakneck Blitz","Bloom Doom","Inferno Overdrive","Hydro Vortex","Gigavolt Havoc","Subzero Slammer","Supersonic Skystrike","Savage Spin-Out","Acid Downpour","Tectonic Rage","Continental Crush","All-Out Pummeling","Shattered Psyche","Never-Ending Nightmare","Devastating Drake","Black Hole Eclipse","Corkscrew Crash","Twinkle Tackle")||s.isMax)&&(A.moveBP=s.bp)
+;const B=function(e,a,t,s,n,l,o,h,c,y){const d=[],u=t.item&&""!==t.item?t.item:t.disabledItem
+;let m=!u||E(t,n)&&"Booster Energy"===u||t.named("Dialga-Origin")&&"Adamant Crystal"===u||t.named("Palkia-Origin")&&"Lustrous Globe"===u||t.name.includes("Giratina-Origin")&&u.includes("Griseous")||t.name.includes("Arceus")&&u.includes("Plate")||t.name.includes("Genesect")&&u.includes("Drive")||t.named("Groudon","Groudon-Primal")&&"Red Orb"===u||t.named("Kyogre","Kyogre-Primal")&&"Blue Orb"===u||t.name.includes("Silvally")&&u.includes("Memory")||u.includes(" Z")||t.name.includes("Zacian")&&"Rusted Sword"===u||t.name.includes("Zamazenta")&&"Rusted Shield"===u||t.name.includes("Ogerpon-Cornerstone")&&"Cornerstone Mask"===u||t.name.includes("Ogerpon-Hearthflame")&&"Hearthflame Mask"===u||t.name.includes("Ogerpon-Wellspring")&&"Wellspring Mask"===u||t.named("Venomicon-Epilogue")&&"Vile Vial"===u
+;if(!m&&u){const a=e.items.get(i(u));m=!(!a?.megaStone||!a.megaStone[t.name]&&!Object.values(a.megaStone).includes(t.name))}if(!m&&y>1&&!t.hasAbility("Sticky Hold")&&(m=!0),
+s.named("Facade")&&a.hasStatus("brn","par","psn","tox")||s.named("Brine")&&t.curHP()<=t.maxHP()/2||s.named("Venoshock")&&t.hasStatus("psn","tox")||s.named("Lash Out")&&z(e,a.boosts)<0)d.push(8192),
+l.moveBP=2*o;else if(s.named("Expanding Force")&&S(a,n)&&n.hasTerrain("Psychic"))s.target="allAdjacentFoes",d.push(6144),
+l.moveBP=1.5*o;else if(s.named("Knock Off")&&!m||s.named("Misty Explosion")&&S(a,n)&&n.hasTerrain("Misty")||s.named("Grav Apple")&&n.isGravity)d.push(6144),
+l.moveBP=1.5*o;else if(s.named("Solar Beam","Solar Blade")&&n.hasWeather("Rain","Heavy Rain","Sand","Hail","Snow"))d.push(2048),l.moveBP=o/2,
+l.weather=n.weather;else if(s.named("Collision Course","Electro Drift")){
+const i=a.hasAbility("Scrappy")||a.hasAbility("Mind's Eye")||n.defenderSide.isForesight,r=t.hasItem("Ring Target")&&!t.hasAbility("Klutz"),h=t.teraType&&"Stellar"!==t.teraType?[t.teraType]:t.types
+;T(e,s,h[0],i,n.isGravity,r)*(h[1]?T(e,s,h[1],i,n.isGravity,r):1)>=2&&(d.push(5461),l.moveBP=o*(5461/4096))}n.attackerSide.isHelpingHand&&(d.push(6144),l.isHelpingHand=!0);const b=e.num>7?5325:6144
+;S(a,n)&&(n.hasTerrain("Electric")&&s.hasType("Electric")||n.hasTerrain("Grassy")&&s.hasType("Grass")||n.hasTerrain("Psychic")&&s.hasType("Psychic"))&&(d.push(b),l.terrain=n.terrain),
+S(t,n)&&(n.hasTerrain("Misty")&&s.hasType("Dragon")||n.hasTerrain("Grassy")&&s.named("Bulldoze","Earthquake"))&&(d.push(2048),l.terrain=n.terrain),
+(a.hasAbility("Technician")&&o<=60||a.hasAbility("Flare Boost")&&a.hasStatus("brn")&&"Special"===s.category||a.hasAbility("Toxic Boost")&&a.hasStatus("psn","tox")&&"Physical"===s.category||a.hasAbility("Mega Launcher")&&s.flags.pulse||a.hasAbility("Strong Jaw")&&s.flags.bite||a.hasAbility("Steely Spirit")&&s.hasType("Steel")||a.hasAbility("Sharpness")&&s.flags.slicing)&&(d.push(6144),
+l.attackerAbility=a.ability),n.attackerSide.isCharge&&s.hasType("Electric")&&(d.push(8192),l.isCharge=!0)
+;const p=`${s.type} Aura`,f=a.hasAbility(p),A=t.hasAbility(p),g=a.hasAbility("Aura Break")||t.hasAbility("Aura Break"),k=n.isAuraBreak,P=n.isFairyAura&&"Fairy"===s.type,B=n.isDarkAura&&"Dark"===s.type
+;if((f||A||P||B)&&(k||g?(d.push(3072),l.attackerAbility=a.ability,l.defenderAbility=t.ability):(d.push(5448),f&&(l.attackerAbility=a.ability),A&&(l.defenderAbility=t.ability))),
+(a.hasAbility("Sheer Force")&&(s.secondaries||s.named("Electro Shot","Order Up"))&&!s.isMax||a.hasAbility("Sand Force")&&n.hasWeather("Sand")&&s.hasType("Rock","Ground","Steel")||a.hasAbility("Analytic")&&("first"!==c||"out"===n.defenderSide.isSwitching||a.abilityOn)||a.hasAbility("Tough Claws")&&s.flags.contact||a.hasAbility("Punk Rock")&&s.flags.sound)&&(d.push(5325),
+l.attackerAbility=a.ability),n.attackerSide.isBattery&&"Special"===s.category&&(d.push(5325),l.isBattery=!0),n.attackerSide.isPowerSpot&&(d.push(5325),l.isPowerSpot=!0),
+a.hasAbility("Rivalry")&&![a.gender,t.gender].includes("N")&&(a.gender===t.gender?(d.push(5120),l.rivalry="buffed"):(d.push(3072),l.rivalry="nerfed"),l.attackerAbility=a.ability),
+!s.isMax&&h&&d.push(4915),(a.hasAbility("Reckless")&&(s.recoil||s.hasCrashDamage)||a.hasAbility("Iron Fist")&&s.flags.punch)&&(d.push(4915),l.attackerAbility=a.ability),
+e.num<=8&&t.hasAbility("Heatproof")&&s.hasType("Fire")?(d.push(2048),l.defenderAbility=t.ability):t.hasAbility("Dry Skin")&&s.hasType("Fire")&&(d.push(5120),l.defenderAbility=t.ability),
+a.hasAbility("Supreme Overlord")&&a.alliesFainted){const e=[4096,4506,4915,5325,5734,6144];d.push(e[Math.min(5,a.alliesFainted)]),l.attackerAbility=a.ability,l.alliesFainted=a.alliesFainted}
+return a.hasItem(`${s.type} Gem`)?(d.push(5325),
+l.attackerItem=a.item):(a.hasItem("Adamant Crystal")&&a.named("Dialga-Origin")||a.hasItem("Adamant Orb")&&a.named("Dialga"))&&s.hasType("Steel","Dragon")||(a.hasItem("Lustrous Orb")&&a.named("Palkia")||a.hasItem("Lustrous Globe")&&a.named("Palkia-Origin"))&&s.hasType("Water","Dragon")||(a.hasItem("Griseous Orb")||a.hasItem("Griseous Core"))&&(a.named("Giratina-Origin")||a.named("Giratina"))&&s.hasType("Ghost","Dragon")||a.hasItem("Vile Vial")&&a.named("Venomicon-Epilogue")&&s.hasType("Poison","Flying")||a.hasItem("Soul Dew")&&a.named("Latios","Latias","Latios-Mega","Latias-Mega")&&s.hasType("Psychic","Dragon")||a.item&&s.hasType(r(a.item))||a.name.includes("Ogerpon-Cornerstone")&&a.hasItem("Cornerstone Mask")||a.name.includes("Ogerpon-Hearthflame")&&a.hasItem("Hearthflame Mask")||a.name.includes("Ogerpon-Wellspring")&&a.hasItem("Wellspring Mask")?(d.push(4915),
+l.attackerItem=a.item):a.hasItem("Muscle Band")&&"Physical"===s.category||a.hasItem("Wise Glasses")&&"Special"===s.category?(d.push(4505),
+l.attackerItem=a.item):a.hasItem("Punching Glove")&&s.flags.punch&&d.push(4506),d}(e,a,t,s,p,A,P,f,k,g);return P=j(Math.max(1,Z(P*O(B,41,2097152)/4096))),
+a.teraType&&(s.type===a.teraType&&a.hasType(a.teraType)||"Stellar"===a.teraType&&s.isStellarFirstUse)&&1===s.hits&&!s.multiaccuracy&&s.priority<=0&&s.bp>0&&!s.named("Dragon Energy","Eruption","Water Spout")&&P<60&&e.num>=9&&(P=60,
+A.moveBP=60),P}function J(e,a,t,i,s,r,n=!1){let l;const o=i.named("Foul Play")?t:a,h=i.named("Body Press")?s.isWonderRoom?"spd":"def":"Special"===i.category?"spa":"atk"
+;r.attackEVs=i.named("Foul Play")?K(e,o,h,s.defenderSide.isPowerTrick):K(e,o,h,s.attackerSide.isPowerTrick,s.isWonderRoom),
+s.attackerSide.isPowerTrick&&("Physical"===i.category&&!i.named("Foul Play")||i.named("Body Press"))&&(r.isPowerTrickAttacker=!0);const c=o.boosts[h]
+;0===c||n&&c<0?l=o.rawStats[h]:t.hasAbility("Unaware")?(l=o.rawStats[h],r.defenderAbility=t.ability):(l=f(o.rawStats[h],c),r.attackBoost=c),
+a.hasAbility("Hustle")&&"Physical"===i.category&&(l=Z(3*l/2),r.attackerAbility=a.ability);const y=function(e,a,t,i,s,r){const n=[]
+;a.hasAbility("Slow Start")&&a.abilityOn&&("Physical"===i.category||"Special"===i.category&&i.isZ)||a.hasAbility("Defeatist")&&a.curHP()<=a.maxHP()/2?(n.push(2048),
+r.attackerAbility=a.ability):a.hasAbility("Solar Power")&&s.hasWeather("Sun","Harsh Sunshine")&&"Special"===i.category||a.named("Cherrim")&&a.hasAbility("Flower Gift")&&s.hasWeather("Sun","Harsh Sunshine")&&"Physical"===i.category?(n.push(6144),
+r.attackerAbility=a.ability,
+r.weather=s.weather):a.hasAbility("Gorilla Tactics")&&"Physical"===i.category&&!a.isDynamaxed||a.hasAbility("Guts")&&a.status&&"Physical"===i.category||a.curHP()<=a.maxHP()/3&&(a.hasAbility("Overgrow")&&i.hasType("Grass")||a.hasAbility("Blaze")&&i.hasType("Fire")||a.hasAbility("Torrent")&&i.hasType("Water")||a.hasAbility("Swarm")&&i.hasType("Bug"))||"Special"===i.category&&a.abilityOn&&a.hasAbility("Plus","Minus")?(n.push(6144),
+r.attackerAbility=a.ability):a.hasAbility("Flash Fire")&&a.abilityOn&&i.hasType("Fire")?(n.push(6144),
+r.attackerAbility="Flash Fire"):a.hasAbility("Steelworker")&&i.hasType("Steel")||a.hasAbility("Dragon's Maw")&&i.hasType("Dragon")||a.hasAbility("Rocky Payload")&&i.hasType("Rock")||a.hasAbility("Fire Mane")&&i.hasType("Fire")?(n.push(6144),
+r.attackerAbility=a.ability):a.hasAbility("Transistor")&&i.hasType("Electric")?(n.push(e.num>=9?5325:6144),
+r.attackerAbility=a.ability):(a.hasAbility("Stakeout")&&a.abilityOn||a.hasAbility("Water Bubble")&&i.hasType("Water")||a.hasAbility("Huge Power","Pure Power")&&"Physical"===i.category)&&(n.push(8192),
+r.attackerAbility=a.ability),s.attackerSide.isFlowerGift&&!a.hasAbility("Flower Gift")&&s.hasWeather("Sun","Harsh Sunshine")&&"Physical"===i.category&&(n.push(6144),r.weather=s.weather,
+r.isFlowerGiftAttacker=!0),s.attackerSide.isSteelySpirit&&i.hasType("Steel")&&(n.push(6144),r.isSteelySpiritAttacker=!0),
+(t.hasAbility("Thick Fat")&&i.hasType("Fire","Ice")||t.hasAbility("Water Bubble")&&i.hasType("Fire")||t.hasAbility("Purifying Salt")&&i.hasType("Ghost"))&&(n.push(2048),r.defenderAbility=t.ability),
+e.num>=9&&t.hasAbility("Heatproof")&&i.hasType("Fire")&&(n.push(2048),r.defenderAbility=t.ability)
+;const l=(t.hasAbility("Tablets of Ruin")||s.isTabletsOfRuin)&&!a.hasAbility("Tablets of Ruin"),o=(t.hasAbility("Vessel of Ruin")||s.isVesselOfRuin)&&!a.hasAbility("Vessel of Ruin")
+;return(l&&"Physical"===i.category||o&&"Special"===i.category)&&(t.hasAbility("Tablets of Ruin")||t.hasAbility("Vessel of Ruin")?r.defenderAbility=t.ability:r["Special"===i.category?"isVesselOfRuin":"isTabletsOfRuin"]=!0,
+n.push(3072)),E(a,s)&&("Physical"===i.category&&"atk"===x(a)||"Special"===i.category&&"spa"===x(a))&&(n.push(5325),r.attackerAbility=a.ability),
+(a.hasAbility("Hadron Engine")&&"Special"===i.category&&s.hasTerrain("Electric")||a.hasAbility("Orichalcum Pulse")&&"Physical"===i.category&&s.hasWeather("Sun","Harsh Sunshine")&&!a.hasItem("Utility Umbrella"))&&(n.push(5461),
+r.attackerAbility=a.ability),
+a.hasItem("Thick Club")&&a.named("Cubone","Marowak","Marowak-Alola","Marowak-Alola-Totem")&&"Physical"===i.category||a.hasItem("Deep Sea Tooth")&&a.named("Clamperl")&&"Special"===i.category||a.hasItem("Light Ball")&&a.name.includes("Pikachu")&&!i.isZ?(n.push(8192),
+r.attackerItem=a.item):i.isZ||i.isMax||!(a.hasItem("Choice Band")&&"Physical"===i.category||a.hasItem("Choice Specs")&&"Special"===i.category)||(n.push(6144),r.attackerItem=a.item),n}(e,a,t,i,s,r)
+;return l=j(Math.max(1,Z(l*O(y,410,131072)/4096))),l}function q(e,a,t,s,r,n,l=!1){let o;const h="def"===s.overrideDefensiveStat||"Physical"===s.category,c=h?"def":"spd"
+;n.defenseEVs=K(e,t,c,r.defenderSide.isPowerTrick,r.isWonderRoom),r.defenderSide.isPowerTrick&&r.isWonderRoom!==h&&(n.isPowerTrickDefender=!0);const y=t.boosts[c]
+;0===y||l&&y>0||s.ignoreDefensive?o=t.rawStats[c]:a.hasAbility("Unaware")||"Nihil Light"===s.name?(o=t.rawStats[c],n.attackerAbility=a.ability):(o=f(t.rawStats[c],y),n.defenseBoost=y),
+r.hasWeather("Sand")&&t.hasType("Rock")&&!h&&(o=Z(3*o/2),n.weather=r.weather),r.hasWeather("Snow")&&t.hasType("Ice")&&h&&(o=Z(3*o/2),n.weather=r.weather);const d=function(e,a,t,s,r,n,l=!1,o=!1){
+const h=[];t.hasAbility("Marvel Scale")&&t.status&&o?(h.push(6144),n.defenderAbility=t.ability):t.named("Cherrim")&&t.hasAbility("Flower Gift")&&r.hasWeather("Sun","Harsh Sunshine")&&!o?(h.push(6144),
+n.defenderAbility=t.ability,n.weather=r.weather):r.defenderSide.isFlowerGift&&r.hasWeather("Sun","Harsh Sunshine")&&!o?(h.push(6144),n.weather=r.weather,
+n.isFlowerGiftDefender=!0):t.hasAbility("Grass Pelt")&&r.hasTerrain("Grassy")&&o?(h.push(6144),n.defenderAbility=t.ability):t.hasAbility("Fur Coat")&&o&&(h.push(8192),n.defenderAbility=t.ability)
+;const c=(a.hasAbility("Sword of Ruin")||r.isSwordOfRuin)&&!t.hasAbility("Sword of Ruin"),y=(a.hasAbility("Beads of Ruin")||r.isBeadsOfRuin)&&!t.hasAbility("Beads of Ruin")
+;return(c&&o||y&&!o)&&(a.hasAbility("Sword of Ruin")||a.hasAbility("Beads of Ruin")?n.attackerAbility=a.ability:n[o?"isSwordOfRuin":"isBeadsOfRuin"]=!0,h.push(3072)),
+E(t,r)&&(o&&"def"===x(t)||!o&&"spd"===x(t))&&(n.defenderAbility=t.ability,h.push(5324)),
+t.hasItem("Eviolite")&&("Dipplin"===t.name||e.species.get(i(t.name))?.nfe)||!o&&t.hasItem("Assault Vest")?(h.push(6144),
+n.defenderItem=t.item):(t.hasItem("Metal Powder")&&t.named("Ditto")&&o||t.hasItem("Deep Sea Scale")&&t.named("Clamperl")&&!o)&&(h.push(8192),n.defenderItem=t.item),h}(e,a,t,0,r,n,l,h)
+;return j(Math.max(0===o?0:1,Z(o*O(d,410,131072)/4096)))}function Y(e,a,t,i,s,r,n,l,o,h=!1){let c=function(e,a,t,i){return 0===i?2:Math.floor(Q(Math.floor(Q(Q(Math.floor(2*e/5+2)*a)*t)/i)/50+2))
+}(a.level,i,s,r);"Singles"!==l.gameType&&["allAdjacent","allAdjacentFoes"].includes(n.target)&&(c=Z(Q(3072*c)/4096)),a.hasAbility("Parental Bond (Child)")&&(c=Z(Q(1024*c)/4096))
+;const y=a.hasAbility("Mega Sol");return(l.hasWeather("Sun")||y)&&n.named("Hydro Steam")&&!a.hasItem("Utility Umbrella")?(c=Z(Q(6144*c)/4096),
+y?o.attackerAbility=a.ability:o.weather=l.weather):t.hasItem("Utility Umbrella")||((l.hasWeather("Sun","Harsh Sunshine")||y)&&n.hasType("Fire")||l.hasWeather("Rain","Heavy Rain")&&!y&&n.hasType("Water")?(c=Z(Q(6144*c)/4096),
+y?o.attackerAbility=a.ability:o.weather=l.weather):((l.hasWeather("Sun")||y)&&n.hasType("Water")||l.hasWeather("Rain")&&n.hasType("Fire"))&&(c=Z(Q(2048*c)/4096),
+y?o.attackerAbility=a.ability:o.weather=l.weather)),h&&(c=Math.floor(Q(1.5*c)),o.isCritical=h),c}function X(e,a,t,i,s,r,n=!1,l,o=0){const h=[]
+;if(!s.defenderSide.isReflect||"Physical"!==i.category||n||s.defenderSide.isAuroraVeil?!s.defenderSide.isLightScreen||"Special"!==i.category||n||s.defenderSide.isAuroraVeil||(h.push("Singles"!==s.gameType?2732:2048),
+r.isLightScreen=!0):(h.push("Singles"!==s.gameType?2732:2048),r.isReflect=!0),s.defenderSide.isAuroraVeil&&!n&&(h.push("Singles"!==s.gameType?2732:2048),r.isAuroraVeil=!0),
+a.hasAbility("Neuroforce")&&l>1?(h.push(5120),r.attackerAbility=a.ability):a.hasAbility("Sniper")&&n?(h.push(6144),r.attackerAbility=a.ability):a.hasAbility("Tinted Lens")&&l<1&&(h.push(8192),
+r.attackerAbility=a.ability),t.isDynamaxed&&i.named("Dynamax Cannon","Behemoth Blade","Behemoth Bash")&&h.push(8192),
+!t.hasAbility("Multiscale","Shadow Shield")||t.curHP()!==t.maxHP()||0!==o||(s.defenderSide.isSR||s.defenderSide.spikes&&!t.hasType("Flying"))&&!t.hasItem("Heavy-Duty Boots")||a.hasAbility("Parental Bond (Child)")||(h.push(2048),
+r.defenderAbility=t.ability),
+((t.hasAbility("Fluffy")||t.hasAbility("Aura Guard"))&&i.flags.contact&&!a.hasAbility("Long Reach")||t.hasAbility("Punk Rock")&&i.flags.sound||t.hasAbility("Ice Scales")&&"Special"===i.category)&&(h.push(2048),
+r.defenderAbility=t.ability),t.hasAbility("Solid Rock","Filter","Prism Armor")&&l>1&&(h.push(3072),r.defenderAbility=t.ability),s.defenderSide.isFriendGuard&&(h.push(3072),r.isFriendGuard=!0),
+t.hasAbility("Fluffy")&&i.hasType("Fire")&&(h.push(8192),r.defenderAbility=t.ability),a.hasItem("Expert Belt")&&l>1&&!i.isZ)h.push(4915),
+r.attackerItem=a.item;else if(a.hasItem("Life Orb"))h.push(5324),r.attackerItem=a.item;else if(a.hasItem("Metronome")&&i.timesUsedWithMetronome>=1){const e=Math.floor(i.timesUsedWithMetronome)
+;e<=4?h.push(4096+819*e):h.push(8192),r.attackerItem=a.item}return i.hasType(function(e){switch(e){case"Chilan Berry":return"Normal";case"Occa Berry":return"Fire";case"Passho Berry":return"Water"
+;case"Wacan Berry":return"Electric";case"Rindo Berry":return"Grass";case"Yache Berry":return"Ice";case"Chople Berry":return"Fighting";case"Kebia Berry":return"Poison";case"Shuca Berry":return"Ground"
+;case"Coba Berry":return"Flying";case"Payapa Berry":return"Psychic";case"Tanga Berry":return"Bug";case"Charti Berry":return"Rock";case"Kasib Berry":return"Ghost";case"Haban Berry":return"Dragon"
+;case"Colbur Berry":return"Dark";case"Babiri Berry":return"Steel";case"Roseli Berry":return"Fairy";default:return}
+}(t.item))&&(l>1||i.hasType("Normal"))&&0===o&&!a.hasAbility("Unnerve","As One (Glastrier)","As One (Spectrier)")&&(t.hasAbility("Ripen")?h.push(1024):h.push(2048),r.defenderItem=t.item),h}
+return function e(t,n,l,o,h){k(n,h),k(l,h),P(n,h),P(l,h),B(n,h.weather),B(l,h.weather),R(n,h.isMagicRoom),R(l,h.isMagicRoom),w(n,h.attackerSide.isPowerTrick,h.isWonderRoom),
+w(l,h.defenderSide.isPowerTrick,h.isWonderRoom),H(n,h),H(l,h),I(n,t),I(l,t),W(n,t),W(l,t),A(t,n,l,h,"def","spd","spe"),M(t,n,l),M(t,l,n),F(n,l,h.isWonderRoom),F(l,n,h.isWonderRoom),v(n,t),v(l,t),
+G(n,h.attackerSide),G(l,h.defenderSide),o.named("Meteor Beam","Electro Shot")&&(n.boosts.spa+=n.hasAbility("Simple")?2:n.hasAbility("Contrary")?-1:1,
+n.boosts.spa=Math.min(6,Math.max(-6,n.boosts.spa))),A(t,n,l,h,"atk","spa"),D(n,h.defenderSide),D(l,h.attackerSide);const c={attackerName:n.name,moveName:o.name,defenderName:l.name,
+isDefenderDynamaxed:l.isDynamaxed,isWonderRoom:h.isWonderRoom}
+;("Stellar"!==n.teraType||"Tera Blast"===o.name||o.isStellarFirstUse)&&(c.isStellarFirstUse="Terapagos-Stellar"!==n.name&&"Tera Blast"===o.name&&"Stellar"===n.teraType&&o.isStellarFirstUse,
+c.attackerTera=n.teraType),
+"Stellar"!==l.teraType&&(c.defenderTera=l.teraType),(o.named("Photon Geyser","Light That Burns the Sky")||o.named("Tera Blast")&&n.teraType||o.named("Tera Starstorm")&&n.teraType&&n.named("Terapagos-Stellar"))&&(o.category=n.stats.atk>n.stats.spa?"Physical":"Special")
+;const y=new a(t,n,l,o,h,0,c);if("Status"===o.category&&!o.named("Nature Power"))return y;o.flags.punch&&n.hasItem("Punching Glove")&&(c.attackerItem=n.item,o.flags.contact=0),
+o.named("Shell Side Arm")&&"Physical"===function(e,a,t){let i=e.stats.atk/a.stats.def,s=e.stats.spa/a.stats.spd;return t&&(i=e.stats.atk/a.stats.spd,s=e.stats.spa/a.stats.def),i>s?"Physical":"Special"
+}(n,l,h.isWonderRoom)&&(o.category="Physical",o.flags.contact=1)
+;const d=!l.isDynamaxed&&(o.breaksProtect||o.isZ||n.isDynamaxed||n.hasAbility("Unseen Fist","Piercing Drill")&&o.flags.contact)||"G-Max One Blow"===o.name||"G-Max Rapid Flow"===o.name
+;if(h.defenderSide.isProtected&&!d)return c.isProtected=!0,y;if("Pain Split"===o.name){const e=Math.floor((n.curHP()+l.curHP())/2),a=Math.max(0,l.curHP()-e);return y.damage=a,y}
+const u=l.hasAbility("Armor Tail","Aroma Veil","Aura Break","Battle Armor","Big Pecks","Bulletproof","Clear Body","Contrary","Damp","Dazzling","Disguise","Dry Skin","Earth Eater","Eelevate","Filter","Flash Fire","Flower Gift","Flower Veil","Fluffy","Friend Guard","Fur Coat","Good as Gold","Grass Pelt","Guard Dog","Heatproof","Heavy Metal","Hyper Cutter","Ice Face","Ice Scales","Illuminate","Immunity","Inner Focus","Insomnia","Keen Eye","Leaf Guard","Levitate","Light Metal","Lightning Rod","Limber","Magic Bounce","Magma Armor","Marvel Scale","Mind's Eye","Mirror Armor","Motor Drive","Multiscale","Oblivious","Overcoat","Own Tempo","Pastel Veil","Punk Rock","Purifying Salt","Queenly Majesty","Sand Veil","Sap Sipper","Shell Armor","Shield Dust","Simple","Snow Cloak","Solid Rock","Soundproof","Sticky Hold","Storm Drain","Sturdy","Suction Cups","Sweet Veil","Tangled Feet","Telepathy","Tera Shell","Thermal Exchange","Thick Fat","Unaware","Vital Spirit","Volt Absorb","Water Absorb","Water Bubble","Water Veil","Well-Baked Body","White Smoke","Wind Rider","Wonder Guard","Wonder Skin"),m=n.hasAbility("Mold Breaker","Teravolt","Turboblaze"),p=o.named("G-Max Drum Solo","G-Max Fire Ball","G-Max Hydrosnipe","Light That Burns the Sky","Menacing Moonraze Maelstrom","Moongeist Beam","Photon Geyser","Searing Sunraze Smash","Sunsteel Strike")
+;u&&(m||p)&&(m&&(c.attackerAbility=n.ability),l.hasItem("Ability Shield")?c.defenderItem=l.item:l.ability="")
+;const g=["As One (Glastrier)","As One (Spectrier)","Battle Bond","Comatose","Disguise","Gulp Missile","Ice Face","Multitype","Neutralizing Gas","Power Construct","RKS System","Schooling","Shields Down","Stance Change","Tera Shift","Zen Mode","Zero to Hero"]
+;n.hasAbility("Neutralizing Gas")&&!g.includes(l.ability||"")&&(c.attackerAbility=n.ability,l.hasItem("Ability Shield")?c.defenderItem=l.item:l.ability=""),
+l.hasAbility("Neutralizing Gas")&&!g.includes(n.ability||"")&&(c.defenderAbility=l.ability,n.hasItem("Ability Shield")?c.attackerItem=n.item:n.ability="")
+;const x=!l.hasAbility("Battle Armor","Shell Armor")&&(o.isCrit||n.hasAbility("Merciless")&&l.hasStatus("psn","tox"))&&1===o.timesUsed;let N=o.type;if("Weather Ball"===o.originalName){
+const e=n.hasItem("Utility Umbrella"),a=n.hasAbility("Mega Sol")
+;N=!h.hasWeather("Sun","Harsh Sunshine")&&!a||e?h.hasWeather("Rain","Heavy Rain")&&!e?"Water":h.hasWeather("Sand")?"Rock":h.hasWeather("Hail","Snow")?"Ice":"Normal":"Fire",
+a?c.attackerAbility=n.ability:c.weather=h.weather,c.moveType=N
+}else o.named("Judgment")&&n.item&&n.item.includes("Plate")?N=r(n.item):"Techno Blast"===o.originalName&&n.item&&n.item.includes("Drive")?(N=function(e){switch(e){case"Burn Drive":return"Fire"
+;case"Chill Drive":return"Ice";case"Douse Drive":return"Water";case"Shock Drive":return"Electric";default:return}}(n.item),
+c.moveType=N):"Multi-Attack"===o.originalName&&n.item&&n.item.includes("Memory")?(N=function(e){if(e.includes("Memory"))return e.substring(0,e.indexOf(" "))}(n.item),
+c.moveType=N):o.named("Natural Gift")&&n.item?.endsWith("Berry")?(N=b(t,n.item).t,c.moveType=N,
+c.attackerItem=n.item):o.named("Nature Power")||"Terrain Pulse"===o.originalName&&S(n,h)?(N=h.hasTerrain("Electric")?"Electric":h.hasTerrain("Grassy")?"Grass":h.hasTerrain("Misty")?"Fairy":h.hasTerrain("Psychic")?"Psychic":"Normal",
+c.terrain=h.terrain,
+o.isMax&&(c.moveType=N),o.named("Nature Power")&&n.hasAbility("Prankster")||!(l.types.includes("Dark")||h.hasTerrain("Psychic")&&S(l,h))||(c.moveType=N)):"Revelation Dance"===o.originalName?N=n.teraType?n.teraType:"???"===n.types[0]&&n.types[1]?n.types[1]:n.types[0]:o.named("Aura Wheel")&&n.named("Morpeko-Hangry")?N="Dark":o.named("Raging Bull")?(n.named("Tauros")?N="Normal":n.named("Tauros-Paldea-Aqua")?N="Water":n.named("Tauros-Paldea-Blaze")?N="Fire":n.named("Tauros-Paldea-Combat")&&(N="Fighting"),
+h.defenderSide.isReflect=!1,
+h.defenderSide.isLightScreen=!1,h.defenderSide.isAuroraVeil=!1):o.named("Ivy Cudgel")?n.named("Ogerpon")||n.name.includes("Ogerpon-Teal")?N="Grass":n.name.includes("Ogerpon-Cornerstone")?N="Rock":n.name.includes("Ogerpon-Hearthflame")?N="Fire":n.name.includes("Ogerpon-Wellspring")&&(N="Water"):o.named("Tera Starstorm")&&"Terapagos-Stellar"===n.name?(o.target="allAdjacentFoes",
+N="Stellar"):o.named("Brick Break","Psychic Fangs")&&(h.defenderSide.isReflect=!1,h.defenderSide.isLightScreen=!1,h.defenderSide.isAuroraVeil=!1)
+;n.hasAbility("Electromorphosis")&&n.abilityOn&&(h.attackerSide.isCharge=!0);let z=!1,Z=!1,j=!1,Q=!1,_=!1,ee=!1,ae=!1,te=!1
+;const ie=o.named("Revelation Dance","Judgment","Nature Power","Techno Blast","Multi-Attack","Natural Gift","Weather Ball","Terrain Pulse","Struggle")||o.named("Tera Blast")&&n.teraType
+;if(!o.isZ&&!ie){const e="Normal"===N
+;(Z=n.hasAbility("Aerilate")&&e)?N="Flying":(_=n.hasAbility("Galvanize")&&e)?N="Electric":(ee=n.hasAbility("Liquid Voice")&&!!o.flags.sound)?N="Water":(j=n.hasAbility("Pixilate")&&e)?N="Fairy":(Q=n.hasAbility("Refrigerate")&&e)?N="Ice":(ae=n.hasAbility("Normalize"))?N="Normal":(te=n.hasAbility("Dragonize")&&e)&&(N="Dragon"),
+_||j||Q||Z||ae||te?(c.attackerAbility=n.ability,z=!0):ee&&(c.attackerAbility=n.ability)}o.named("Tera Blast")&&n.teraType&&(N=n.teraType),o.type=N
+;const se=n.hasAbility("Scrappy")||n.hasAbility("Mind's Eye")||h.defenderSide.isForesight,re=l.hasItem("Ring Target")&&!l.hasAbility("Klutz")
+;let ne=T(t,o,l.types[0],se,h.isGravity,re)*(l.types[1]?T(t,o,l.types[1],se,h.isGravity,re):1);if(l.teraType&&"Stellar"!==l.teraType&&(ne=T(t,o,l.teraType,se,h.isGravity,re)),
+0===ne&&o.hasType("Ground")&&l.hasItem("Iron Ball")&&!l.hasAbility("Klutz")&&(ne=1),0===ne&&o.named("Thousand Arrows")&&(ne=1),0===ne)return y
+;if(o.named("Sky Drop")&&(l.hasType("Flying")||l.weightkg>=200||h.isGravity)||o.named("Synchronoise")&&!l.hasType(n.types[0])&&(!n.types[1]||!l.hasType(n.types[1]))||o.named("Dream Eater")&&!l.hasStatus("slp")&&!l.hasAbility("Comatose")||o.named("Steel Roller")&&!h.terrain||o.named("Poltergeist")&&(!l.item||E(l,h)&&l.hasItem("Booster Energy")))return y
+;if(h.hasWeather("Harsh Sunshine")&&o.hasType("Water")||h.hasWeather("Heavy Rain")&&o.hasType("Fire"))return c.weather=h.weather,y
+;h.hasWeather("Strong Winds")&&l.hasType("Flying")&&t.types.get(i(o.type)).effectiveness.Flying>1&&(ne/=2,c.weather=h.weather),"Stellar"===o.type&&(c.defenderTera=l.teraType,ne=l.teraType?2:1)
+;const le=ne;if(!l.hasAbility("Tera Shell")||l.curHP()!==l.maxHP()||(h.defenderSide.isSR||h.defenderSide.spikes&&!l.hasType("Flying"))&&!l.hasItem("Heavy-Duty Boots")||(ne=.5,
+c.defenderAbility=l.ability),
+l.hasAbility("Wonder Guard")&&ne<=1||o.hasType("Grass")&&l.hasAbility("Sap Sipper")||o.hasType("Fire")&&l.hasAbility("Flash Fire","Well-Baked Body")||o.hasType("Water")&&l.hasAbility("Dry Skin","Storm Drain","Water Absorb")||o.hasType("Electric")&&l.hasAbility("Lightning Rod","Motor Drive","Volt Absorb")||o.hasType("Ground")&&!h.isGravity&&!o.named("Thousand Arrows")&&!l.hasItem("Iron Ball")&&l.hasAbility("Levitate","Eelevate")||o.flags.bullet&&l.hasAbility("Bulletproof")||o.flags.sound&&!o.named("Clangorous Soul")&&l.hasAbility("Soundproof")||o.priority>0&&l.hasAbility("Queenly Majesty","Dazzling","Armor Tail")||o.hasType("Ground")&&l.hasAbility("Earth Eater")||o.flags.wind&&l.hasAbility("Wind Rider"))return c.defenderAbility=l.ability,
+y;if(o.hasType("Ground")&&!o.named("Thousand Arrows")&&!h.isGravity&&l.hasItem("Air Balloon"))return c.defenderItem=l.item,y
+;if(o.priority>0&&h.hasTerrain("Psychic")&&S(l,h))return c.terrain=h.terrain,y;const oe=o.named("Heat Crash","Heavy Slam","Low Kick","Grass Knot");if(l.isDynamaxed&&oe)return y;c.HPEVs=K(t,l,"hp")
+;const he=function(e,a){return a.named("Seismic Toss","Night Shade")?e.level:a.named("Dragon Rage")?40:a.named("Sonic Boom")?20:0}(n,o);if(he)return n.hasAbility("Parental Bond")?(y.damage=[he,he],
+c.attackerAbility=n.ability):y.damage=he,y;if(o.named("Final Gambit"))return y.damage=n.curHP(),y;if(o.named("Guardian of Alola")){let e=Math.floor(3*l.curHP()/4)
+;return h.defenderSide.isProtected&&n.item&&n.item.includes(" Z")&&(e=Math.ceil(e/4-.5)),y.damage=e,y}if(o.named("Nature's Madness")){const e=h.defenderSide.isProtected?0:Math.floor(l.curHP()/2)
+;return y.damage=e,y}if(o.named("Spectral Thief")){let e;for(e in l.boosts)l.boosts[e]>0&&(n.boosts[e]+=n.hasAbility("Contrary")?-l.boosts[e]:l.boosts[e],n.boosts[e]>6&&(n.boosts[e]=6),
+n.boosts[e]<-6&&(n.boosts[e]=-6),n.stats[e]=f(n.rawStats[e],n.boosts[e]),l.boosts[e]=0,l.stats[e]=l.rawStats[e])}o.hits>1&&(c.hits=o.hits),n.stats.spe,l.stats.spe;const ce=$(t,n,l,o,h,z,c)
+;if(0===ce)return y;const ye=J(t,n,l,o,h,c,x),de=q(t,n,l,o,h,c,x),ue="def"===o.overrideDefensiveStat||"Physical"===o.category?"def":"spd",me=Y(0,n,l,ce,ye,de,o,h,c,x)
+;(n.hasAbility("Triage")&&o.drain||n.hasAbility("Gale Wings")&&o.hasType("Flying")&&n.curHP()===n.maxHP())&&(o.priority=1,c.attackerAbility=n.ability),
+l.hasItem("Electric Seed","Misty Seed","Grassy Seed","Psychic Seed")&&h.hasTerrain(l.item.substring(0,l.item.indexOf(" ")))&&s[l.item]===ue&&(c.defenderItem=l.item);let be=U(n,o,c),pe=V(n,o,be)
+;const Se=n.hasStatus("brn")&&"Physical"===o.category&&!n.hasAbility("Guts")&&!o.named("Facade");c.isBurned=Se;const fe=X(0,n,l,o,h,c,x,ne);let Ae=!1
+;h.defenderSide.isProtected&&(n.isDynamaxed&&"G-Max One Blow"!==o.name&&"G-Max Rapid Flow"!==o.name||!n.isDynamaxed&&(n.hasAbility("Unseen Fist","Piercing Drill")||o.isZ&&n.item&&n.item.includes(" Z")))&&(Ae=!0,
+c.isProtected=!0);const ge=O(fe,41,131072),Te="Singles"!==h.gameType&&["allAdjacent","allAdjacentFoes"].includes(o.target);let ke;if(n.hasAbility("Parental Bond")&&1===o.hits&&!Te){const a=n.clone()
+;a.ability="Parental Bond (Child)",C(t,a,l,o,h,c),ke=e(t,a,l,o,h).damage,c.attackerAbility=n.ability}const Pe=[];for(let e=0;e<16;e++)Pe[e]=L(me,e,ne,Se,pe,ge,Ae);if(y.damage=ke?[Pe,ke]:Pe,
+o.timesUsed>1||o.hits>1){const e=c.defenseBoost,a=c.attackBoost;let i=1;o.timesUsed>1?(c.moveTurns=`over ${o.timesUsed} turns`,i=o.timesUsed):i=o.hits;let s=[!1,!1];const r=[Pe];for(let e=1;e<i;e++){
+s=C(t,n,l,o,h,c,s[0],s[1]);const a=J(t,n,l,o,h,c,x),i=q(t,n,l,o,h,c,x);z=z&&n.hasAbility("Aerilate","Galvanize","Pixilate","Refrigerate","Normalize","Dragonize"),o.timesUsed>1&&(be=U(n,o,c),ne=le,
+pe=V(n,o,be,e));const y=Y(0,n,l,$(t,n,l,o,h,z,c,e+1),a,i,o,h,c,x),d=O(X(0,n,l,o,h,c,x,ne,e),41,131072),u=[];for(let e=0;e<16;e++){const a=L(y,e,ne,Se,pe,d,Ae);u[e]=a}r[e]=u}y.damage=r,
+c.defenseBoost=e,c.attackBoost=a}return y}}
+
+// Zero Defense is legitimate after nature-stat overflow. Keep the native
+// calculator for normal stats; use the same upstream Gen 7-9 mechanics with
+// zero preserved and the simulator's integer-division result for this case.
+function calcOmWithZeroDefense(ns, nativeCalculate) {
+    let calculateZero;
+    return function(gen, attacker, defender, move, field, ...rest) {
+        const generation = typeof gen === 'number' ? ns.Generations.get(gen) : gen;
+        const raw = defender?.rawStats;
+        if (generation?.num >= 7 && generation.num <= 9 && raw &&
+            (raw.def === 0 || raw.spd === 0 || (field?.defenderSide?.isPowerTrick && raw.atk === 0))) {
+            calculateZero ||= calcOmZeroDefenseEngine(ns);
+            return calculateZero(generation, attacker.clone(), defender.clone(), move.clone(),
+                field ? field.clone() : new ns.Field());
+        }
+        return nativeCalculate.call(ns, gen, attacker, defender, move, field, ...rest);
+    };
+}
 
     const CALC_OM_ABILITY_MODES = new Set(['pokebilities', 'sharedpower']);
     const calcOmAbilityMode = () => CALC_OM_ABILITY_MODES.has(calcOmSelected());
@@ -13403,9 +14176,10 @@ let importPopupClass = null;
         const selected = pokemon.__qolOmTracked ? pokemon.__qolOmReal : pokemon.ability;
         if (selected) pool.add(selected);
 
-        if (mode === 'pokebilities') {
+        if (calcOmHas('pokebilities')) {
             calcOmSpeciesAbilityList(pokemon.species).forEach((a) => pool.add(a));
-        } else if (mode === 'sharedpower') {
+        }
+        if (calcOmHas('sharedpower')) {
             (pokemon.__qolOmShared || []).forEach((a) => pool.add(a));
         }
         return [...pool];
@@ -13686,8 +14460,9 @@ function installCalcLoadGuards(){
         if (typeof proto.clone !== 'function') return fail('Pokemon.prototype.clone is missing');
         if (typeof ns.calculate !== 'function') return fail('calc.calculate is missing');
 
-        const originalCalculate = ns.calculate;
+        const originalCalculate = calcOmWithZeroDefense(ns, ns.calculate);
         const wrapped = function (gen, attacker, defender, move, field, ...rest) {
+            if (calcOmOrdered().some(mode=>qolCalcAdvanced.has(mode)) || (calcOmGenNumber()===9&&['sharedpower','pokebilities'].some(mode=>calcOmHas(mode)))) return originalCalculate.call(ns,gen,attacker,defender,move,field,...rest);
             const active = calcOmAbilityMode();
             if (!active && !attacker?.__qolOmTracked && !defender?.__qolOmTracked) {
                 return originalCalculate.call(ns, gen, attacker, defender, move, field, ...rest);
@@ -13750,6 +14525,7 @@ function installCalcLoadGuards(){
     }
 
     function calcOmStatusMessage() {
+        if (calcOmOrdered().some(mode=>qolCalcAdvanced.has(mode))) return qolCalcLoadError ? 'OM calculation unavailable: '+qolCalcLoadError : '';
         if (!calcOmAbilityMode()) return '';
         if (!calcOmSupport.ok) return `Ability modes are not active: ${calcOmSupport.reason}`;
         if (calcOmSupport.cloneLost) return 'Ability modes: the calc clones Pokémon without keeping their ability pool, so only the selected ability applies.';
@@ -13787,7 +14563,7 @@ function installCalcLoadGuards(){
         const names = calcOmAllAbilityNames();
         const key = `${calcOmGenNumber()}|${names.length}`;
         if (list.dataset.key !== key) {
-            list.replaceChildren(...names.map((name) => {
+            list.replaceChildren(new Option('Everything','Everything'),new Option('Clear All','Clear All'),...names.map((name) => {
                 const option = document.createElement('option');
                 option.value = name;
                 return option;
@@ -13840,6 +14616,11 @@ function installCalcLoadGuards(){
         const add = () => {
             const typed = input.value.trim();
             if (!typed) return;
+            if(toSearchId(typed)==='clearall'){group.dataset.abilities='[]';input.value='';calcOmRenderSharedChips(group);changed();return;}
+            if(toSearchId(typed)==='everything'){
+                group.dataset.abilities=JSON.stringify([...new Set([...calcOmSharedList(group),...qolCalcEverything('abilities')])]);
+                input.value='';calcOmRenderSharedChips(group);changed();return;
+            }
             const match = calcOmAllAbilityNames().find((n) => toSearchId(n) === toSearchId(typed));
             if (!match) { input.style.outline = '3px solid #c0392b'; return; }
             input.style.outline = 'cursor: pointer';
@@ -14047,7 +14828,7 @@ function installCalcLoadGuards(){
         if (!name) return null;
         const id = toSearchId(name);
         const fromGeneration = genData?.species?.get?.(id);
-        if (fromGeneration?.baseStats && fromGeneration.exists !== false) return fromGeneration;
+        if (fromGeneration?.baseStats && fromGeneration.exists !== false) return {...fromGeneration, prevo: qolCalcEngine?.dex.species.get(name)?.prevo || fromGeneration.prevo};
         const dex = window.pokedex || (typeof pokedex !== 'undefined' ? pokedex : {});
         return dex[name] || dex[id] || Object.values(dex).find((species) => toSearchId(species?.name) === id) || null;
     }
@@ -14144,12 +14925,19 @@ function installCalcLoadGuards(){
     }
 
     function applyCalcOm(pokemon, pokeInfo) {
-        const mod = calcOmSelected();
+        const applied = String(window.$(pokeInfo).data('qolOmApplied') || '').split(',');
+        for (const mod of calcOmOrdered()) {
+            if (!applied.includes(mod)) pokemon = applyCalcOmSingle(pokemon, pokeInfo, mod);
+        }
+        return pokemon;
+    }
+
+    function applyCalcOmSingle(pokemon, pokeInfo, mod) {
         if (!mod || !pokemon?.species) return pokemon;
         if (mod === 'categoryswap' || mod === 'revelationmons') return calcOmPreviewMoves(pokemon, mod);
 
         if (CALC_OM_ABILITY_MODES.has(mod)) {
-            pokemon.__qolOmShared = mod === 'sharedpower' ? calcOmSharedAbilities(calcOmSide(pokeInfo)) : [];
+            pokemon.__qolOmShared = calcOmHas('sharedpower') ? calcOmSharedAbilities(calcOmSide(pokeInfo)) : [];
             calcOmTrackAbilities(pokemon, calcOmAbilityPool(pokemon, mod));
             calcOmApplySkillLink(pokemon);
             return pokemon;
@@ -14177,7 +14965,7 @@ function installCalcLoadGuards(){
         }
 
         if (mod === 'godlygift') {
-            const god = calcOmEnteredSpecies(pokemon, pokeInfo);
+            const god = calcOmFormSource(pokeInfo, pokemon.gen, 'godlygift');
             const side = calcOmSide(pokeInfo);
             const donatedStat = document.querySelector(`#qol-om-slot-${side}`)?.value;
             if (god && donatedStat) {
@@ -14191,7 +14979,7 @@ function installCalcLoadGuards(){
             return pokemon;
         }
 
-        if (['badnboosted', 'flipped', '350cup', 'scalemons', 'natureswap'].includes(mod)) {
+        if (['badnboosted', 'flipped', '350cup', 'scalemons', 'natureswap','reevolution'].includes(mod)) {
             calcOmSetBaseStats(pokemon, calcOmModifiedStats(pokemon, mod));
         }
         return pokemon;
@@ -14303,9 +15091,10 @@ function installCalcLoadGuards(){
         if (match) select.val(match.value);
     }
 
-    function calcOmFormSource(pokeInfo, genData) {
+    function calcOmFormSource(pokeInfo, genData, mod) {
         const side = calcOmSide(pokeInfo);
-        const name = document.querySelector(`#qol-om-source-${side}`)?.value?.trim();
+        const sourceId = mod === 'godlygift' ? `qol-om-god-${side}` : `qol-om-source-${side}`;
+        const name = document.querySelector('#' + sourceId)?.value?.trim();
         return calcOmFindSpecies(name, genData);
     }
 
@@ -14323,10 +15112,12 @@ function installCalcLoadGuards(){
         select.val(ability);
     }
 
-    function calcOmFormTypes(pokeInfo, pokemon, mod, genData) {
+    function calcOmFormTypes(pokeInfo, pokemon, mod, genData, fromTypes) {
+        if(mod==='thecardgame')return [...new Set((fromTypes||calcOmSpeciesTypes(pokemon)).map(cardGameType))];
+        if(mod==='crossevolution'){try{return qolCalcEngine?.crossEvolution(pokemon.name,document.querySelector('#qol-om-cross-'+calcOmSide(pokeInfo))?.value,undefined,fromTypes)?.types || null;}catch(e){return null;}}
         if (mod === 'camomons') {
             const types = [];
-            const moveSelectors = pokeInfo.find('.move-selector').toArray().slice(0, 2);
+            const moveSelectors = pokeInfo.find('select.move-selector').toArray().slice(0, 2);
             for (let index = 0; index < moveSelectors.length; index++) {
                 const moveSelector = moveSelectors[index];
                 const move = genData?.moves?.get?.(toSearchId(moveSelector.value));
@@ -14346,11 +15137,17 @@ function installCalcLoadGuards(){
             return clampBaseStats(sharedModifier({...pokemon, baseStats: original}, original) || stats);
         }
 
+        if(mod==='crossevolution'){try{return qolCalcEngine?.crossEvolution(pokemon.name,document.querySelector('#qol-om-cross-'+calcOmSide(pokeInfo))?.value,original)?.stats || null;}catch(e){return null;}}
         if (mod === 'reevolution') {
-            const prevo = pokemon?.prevo && (genData?.species?.get?.(toSearchId(pokemon.prevo)) || calcOmFindSpecies(pokemon.prevo, genData));
-            if (prevo?.exists === false || !prevo?.baseStats || prevo.battleOnly) return null;
-            if (prevo?.baseStats) {
-                for (const stat of STATS) stats[stat] = clamp255(stats[stat] + original[stat] - calcOmSpeciesStat(prevo, stat));
+            const dex=qolCalcEngine?.dex.mod('gen'+calcOmGenNumber());
+            const native=dex?.species.get(pokemon.name);
+            const base=native && dex.species.get((Array.isArray(native.battleOnly)?native.battleOnly[0]:native.battleOnly)||native.changesFrom||native.name);
+            const prevoName=native?.prevo || base?.prevo || pokemon.prevo;
+            const prevo=prevoName && (dex?.species.get(prevoName) || calcOmFindSpecies(prevoName,genData));
+            if(!prevo?.baseStats || prevo.exists===false)return null;
+            for(const stat of STATS){
+                const difference=(native && !native.prevo ? base.baseStats[stat] : original[stat])-calcOmSpeciesStat(prevo,stat);
+                stats[stat]=clamp255(stats[stat]+difference);
             }
         } else if (mod === 'natureswap') {
             const natureName = pokeInfo.find('.nature').val();
@@ -14376,7 +15173,7 @@ function installCalcLoadGuards(){
                 stats[stat] = clamp255(stats[stat] + Math.floor(calcOmSpeciesStat(donor, stat) / 4));
             }
         } else if (mod === 'godlygift') {
-            const god = calcOmFormSource(pokeInfo, genData);
+            const god = calcOmFormSource(pokeInfo, genData, 'godlygift');
             const donatedStat = document.querySelector(`#qol-om-slot-${calcOmSide(pokeInfo)}`)?.value;
             if (!god || !STATS.includes(donatedStat)) return null;
             stats[donatedStat] = calcOmSpeciesStat(god, donatedStat);
@@ -14393,15 +15190,16 @@ function installCalcLoadGuards(){
         // Items, moves (except Camomons), abilities, EVs, IVs, and boosts must
         // never cause the calculator to reset a manually edited set.
         const parts = [calcOmGenNumber(), calcOmFormSpeciesName(pokeInfo), mod];
+        if(mod==='crossevolution')parts.push(document.querySelector(`#qol-om-cross-${side}`)?.value || '');
         if (mod === 'franticfusions' || mod === 'godlygift') {
             parts.push(document.querySelector(`#qol-om-source-${side}`)?.value || '');
         }
         if (mod === 'godlygift') {
-            parts.push(document.querySelector(`#qol-om-slot-${side}`)?.value || '');
+            parts.push(document.querySelector(`#qol-om-slot-${side}`)?.value || '', document.querySelector(`#qol-om-god-${side}`)?.value || '');
         }
         if (mod === 'natureswap') parts.push(pokeInfo.find('.nature').val() || '');
         if (mod === 'camomons') {
-            parts.push(...pokeInfo.find('.move-selector').toArray().slice(0, 2).map(el => el.value));
+            parts.push(...pokeInfo.find('select.move-selector').toArray().slice(0, 2).map(el => el.value));
             parts.push(...pokeInfo.find('.move-type').toArray().slice(0, 2).map(el => el.value));
         }
         return JSON.stringify(parts);
@@ -14410,12 +15208,12 @@ function installCalcLoadGuards(){
     function syncCalcOmForm(pokeInfo, {force = false} = {}) {
         if (!pokeInfo?.length || pokeInfo[0].__qolOmSyncing) return;
 
-        const mod = calcOmSelected();
-        const formMod = mod && !CALC_OM_ABILITY_MODES.has(mod) &&
-            !['revelationmons', 'categoryswap'].includes(mod) ? mod : '';
+        const formModes = calcOmFormModes();
+        if(calcOmHas('thecardgame'))formModes.push('thecardgame');
+        const formMod = formModes.join(',');
         // Nothing to apply and nothing to undo.
         if (!formMod && !pokeInfo.data('qolOmApplied')) return;
-        const key = calcOmFormKey(pokeInfo, formMod);
+        const key = JSON.stringify(formModes.map(mod => calcOmFormKey(pokeInfo, mod)));
         if (!force && pokeInfo.data('qolOmFormKey') === key) return;
 
         const genData = calcOmGeneration();
@@ -14424,13 +15222,18 @@ function installCalcLoadGuards(){
 
         pokeInfo[0].__qolOmSyncing = true; // our own change triggers must not re-enter
         try {
-            let stats = native.stats;
-            let types = native.types;
+            const baseline = calcOmNativeBaseline?.(pokeInfo);
+            let stats = baseline?.stats || native.stats;
+            let types = baseline?.types || native.types;
 
-            if (formMod) {
-                stats = calcOmFormModifiedStats(pokeInfo, native.species, formMod, genData, native.stats) || native.stats;
-                types = calcOmFormTypes(pokeInfo, native.species, formMod, genData) || native.types;
+            const trace=[];
+            for (const mod of formModes) {
+                const before={...stats};
+                stats = calcOmFormModifiedStats(pokeInfo, {...native.species, baseStats: stats}, mod, genData, stats) || stats;
+                types = calcOmFormTypes(pokeInfo, native.species, mod, genData, types) || types;
+                trace.push({mod,before,after:{...stats},source:mod==='godlygift'?document.querySelector('#qol-om-god-'+calcOmSide(pokeInfo))?.value:mod==='crossevolution'?document.querySelector('#qol-om-cross-'+calcOmSide(pokeInfo))?.value:mod==='franticfusions'?document.querySelector('#qol-om-source-'+calcOmSide(pokeInfo))?.value:undefined});
             }
+            pokeInfo.data('qolOmFormTrace',trace);
 
             calcOmWriteFormStats(pokeInfo, stats);
             calcOmSetType(pokeInfo.find('.type1'), types[0]);
@@ -14457,7 +15260,7 @@ function installCalcLoadGuards(){
             if (gen.num < 3 || stat === 'hp') return original.apply(this, arguments);
             const nature = gen.natures.get(toSearchId(natureName || 'Serious'));
             const multiplier = nature?.plus === nature?.minus ? 1 :
-                nature?.plus === stat ? 1.1 : nature?.minus === stat && calcOmMode !== 'natureswap' ? 0.9 : 1;
+                nature?.plus === stat ? 1.1 : nature?.minus === stat && !calcOmHas('natureswap') ? 0.9 : 1;
             if (multiplier === 1) return original.apply(this, arguments);
             const raw = original.call(this, gen, stat, base, iv, ev, level, 'Serious');
             return natureStatValue(raw, multiplier, calcOmOverflow);
@@ -14515,7 +15318,7 @@ function installCalcLoadGuards(){
                 label.textContent = labelText;
                 label.title = description;
 
-                buttonRows[Math.floor(index / 3)].append(input, label);
+                buttonRows[Math.floor(index / 3)].append(input, label, document.createTextNode(' '));
             }
             buttonRows.forEach((buttonRow) => row.append(buttonRow));
             group.insertAdjacentElement('afterend', row);
@@ -14554,36 +15357,22 @@ function installCalcLoadGuards(){
                 fields.dataset.side = side;
                 fields.style.cssText = 'display:none;flex-direction:column;align-items:flex-start;width:100%;box-sizing:border-box;flex:0 0 100%;clear:both;margin:4px 0 0;padding:0;';
 
-                const sourceLabel = document.createElement('div');
-                sourceLabel.className = 'qol-om-source-label';
-                sourceLabel.style.cssText = 'display:inline-flex;align-items:center;gap:5px;';
-                const sourceText = document.createElement('span');
-                const source = document.createElement('input');
-                source.type = 'search';
-                source.id = `qol-om-source-${side}`;
-                source.className = 'qol-calc-om-source';
-                source.placeholder = '(none)';
-                source.style.width = '170px';
-                source.autocomplete = 'off';
-                source.setAttribute('list', 'qol-om-source-list');
-                sourceLabel.append(sourceText, source);
-
-                const slotLabel = document.createElement('label');
-                slotLabel.className = 'qol-om-slot-label';
-                slotLabel.style.cssText = 'display:none;align-items:center;gap:5px;margin:4px 0 0;';
-                const slotText = document.createElement('span');
-                slotText.textContent = 'Slot';
-                const slot = document.createElement('select');
-                slot.id = `qol-om-slot-${side}`;
-                for (const stat of STATS) {
-                    const option = document.createElement('option');
-                    option.value = stat;
-                    option.textContent = stat.toUpperCase();
-                    slot.append(option);
-                }
-                slotLabel.append(slotText, slot);
-
-                fields.append(sourceLabel, slotLabel);
+                const makeSource = (cls, labelText, id) => {
+                    const line=document.createElement('div');line.className='info-group '+cls;
+                    const label=document.createElement('label');label.textContent=labelText;label.htmlFor=id;
+                    const select=document.createElement('select');select.id=id;select.className='qol-calc-om-source';
+                    select.setAttribute('aria-label',side.toUpperCase()+' '+labelText);select.append(new Option('(none)',''));
+                    line.append(label,document.createTextNode(' '),select);return line;
+                };
+                const sourceLabel=makeSource('qol-om-source-label','Donor',`qol-om-source-${side}`);
+                const godLabel=makeSource('qol-om-god-label','God',`qol-om-god-${side}`);
+                const crossLabel=makeSource('qol-om-cross-label','Evolution',`qol-om-cross-${side}`);
+                const slotLabel=document.createElement('div');slotLabel.className='info-group qol-om-slot-label';
+                const slotText=document.createElement('label');slotText.textContent='God stat';slotText.htmlFor=`qol-om-slot-${side}`;
+                const slot=document.createElement('select');slot.id=`qol-om-slot-${side}`;
+                for(const stat of STATS)slot.append(new Option(stat.toUpperCase(),stat));
+                slotLabel.append(slotText,document.createTextNode(' '),slot);
+                fields.append(sourceLabel,godLabel,slotLabel,crossLabel);
                 anchor.insertAdjacentElement('afterend', fields);
 
                 calcOmBuildSharedRow(side, form, fields);
@@ -14591,46 +15380,14 @@ function installCalcLoadGuards(){
 
             // ---------- searchable Pokémon pickers ----------
 
-            const updateSourceSuggestions = (event) => {
-                const source = event.currentTarget;
-                let list = document.getElementById('qol-om-source-list');
-                if (!list) {
-                    list = document.createElement('datalist');
-                    list.id = 'qol-om-source-list';
-                    row.append(list);
-                }
-                list.replaceChildren(...calcOmSourceSuggestions(source.value).map((name) => new Option(name, name)));
-            };
-            for (const source of document.querySelectorAll('.qol-calc-om-source')) {
-                source.addEventListener('focus', updateSourceSuggestions);
-                source.addEventListener('input', updateSourceSuggestions);
-            }
-
             // ---------- show/hide the per-mode fields ----------
 
             const updateInlineControls = () => {
-                const mod = calcOmSelected();
-                const sourceModes = {
-                    franticfusions: ['Donor', 'Fusion donor'],
-                    godlygift: ['God', 'God Pokémon'],
-                };
-                const config = sourceModes[mod];
-                const sharedMode = mod === 'sharedpower';
-
-                for (const fields of document.querySelectorAll('.qol-calc-om-fields')) {
-                    const side = fields.dataset.side || 'p1';
-                    const sourceLabel = fields.querySelector('.qol-om-source-label');
-                    const sourceText = sourceLabel.querySelector('span');
-                    const source = sourceLabel.querySelector('.qol-calc-om-source');
-                    const slotLabel = fields.querySelector('.qol-om-slot-label');
-
-                    fields.style.display = config ? 'flex' : 'none';
-                    sourceText.textContent = config ? config[0] : '';
-                    source.title = config ? config[1] : '';
-                    source.setAttribute('aria-label', `${side.toUpperCase()} ${config?.[0] || 'OM source'}`);
-                    slotLabel.style.display = mod === 'godlygift' ? 'inline-flex' : 'none';
+                for(const fields of document.querySelectorAll('.qol-calc-om-fields')){
+                    fields.style.display=['franticfusions','godlygift','crossevolution'].some(calcOmHas)?'block':'none';
+                    for(const [cls,mode] of [['qol-om-source-label','franticfusions'],['qol-om-god-label','godlygift'],['qol-om-slot-label','godlygift'],['qol-om-cross-label','crossevolution']])fields.querySelector('.'+cls).hidden=!calcOmHas(mode);
                 }
-
+                const sharedMode=calcOmHas('sharedpower');
                 for (const sharedGroup of document.querySelectorAll('.qol-om-shared-group')) {
                     sharedGroup.style.display = sharedMode ? '' : 'none';
                 }
@@ -14642,15 +15399,27 @@ function installCalcLoadGuards(){
 
             window.createPokemon = function (pokeInfo, ...args) {
                 const pokemon = originalCreatePokemon.call(this, pokeInfo, ...args);
-                if (!calcOmMode || typeof pokeInfo === 'string') return pokemon;
-                const applied = window.$(pokeInfo).data('qolOmApplied');
-                return applied === calcOmSelected() ? pokemon : applyCalcOm(pokemon, pokeInfo);
+                // The native constructor treats an empty ability as "use the
+                // species default". The UI's (other) option means no ability.
+                // Normalize before OM tracking so clones cannot restore it.
+                if (typeof pokeInfo !== 'string' && window.$(pokeInfo).find('select.ability').val() === '') pokemon.ability = 'No Ability';
+                if (!calcOmModes.size || typeof pokeInfo === 'string') return pokemon;
+                return applyCalcOm(pokemon, pokeInfo);
+            };
+
+            calcOmNativeBaseline = (form) => {
+                if (!window.shouldUseTS && !window.shouldUseScale && !window.shouldUseMnM) return null;
+                const restore=calcOmPreserveFormValues(form);
+                try {
+                    originalAutoUpdateStats.call(window, '#' + form.attr('id'));
+                    return {stats: calcOmReadFormStats(form), types: [form.find('.type1').val(), form.find('.type2').val()].filter(type => type && type !== '???')};
+                } finally { restore(); }
             };
 
             window.autoUpdateStats = function (side, ...args) {
                 const pokeInfo = window.$(side);
                 const ability = pokeInfo.find('select.ability');
-                const restoreUserValues=calcOmPreserveFormValues(pokeInfo);const flags=[!!window.shouldUseMnM,!!window.shouldUseTS,!!window.shouldUseScale,calcOmSelected()].join('|');const previousFlags=pokeInfo.data('qolOmLastNativeFlags');
+                const restoreUserValues=calcOmPreserveFormValues(pokeInfo);const flags=[!!window.shouldUseMnM,!!window.shouldUseTS,!!window.shouldUseScale,calcOmOrdered().join(',')].join('|');const previousFlags=pokeInfo.data('qolOmLastNativeFlags');
                 const previousAbility = ability.val();
                 const previousOption = ability.find('option:selected').first();
                 const previousLabel = previousOption.text();
@@ -14666,7 +15435,8 @@ function installCalcLoadGuards(){
                 const sameSpecies = previousSpecies === currentSpecies &&
                     previousForme === currentForme &&
                     lastLoaded === currentSpecies + '|' + currentForme;
-                if(sameSpecies&&(previousFlags===undefined||previousFlags===flags)&&!window.shouldUseMnM)restoreUserValues();pokeInfo.data('qolOmLastNativeFlags',flags);
+                const preservedValues=sameSpecies&&!window.shouldUseMnM&&(previousFlags===flags||(previousFlags===undefined&&!window.shouldUseTS&&!window.shouldUseScale));
+                if(preservedValues)restoreUserValues();pokeInfo.data('qolOmLastNativeFlags',flags);
                 const updatedAbility = pokeInfo.find('select.ability');
                 if (sameSpecies && !window.shouldUseMnM && previousAbility && updatedAbility.length &&
                     updatedAbility.val() !== previousAbility) {
@@ -14681,7 +15451,8 @@ function installCalcLoadGuards(){
                 }
                 if(sameSpecies&&!window.shouldUseMnM){window.calcHP?.(pokeInfo);window.calcStats?.(pokeInfo);}
                 pokeInfo.data('qolOmLastLoadedSpecies', currentSpecies + '|' + currentForme);
-                if (pokeInfo.length) syncCalcOmForm(pokeInfo);
+                // Native OM changes overwrite the base stats; reapply our form modifiers.
+                if (pokeInfo.length) syncCalcOmForm(pokeInfo, {force: !preservedValues});
                 return result;
             };
 
@@ -14705,9 +15476,9 @@ function installCalcLoadGuards(){
                     if (calcOmAbilityMode()) switchIns.forEach(calcOmAutoSetField);
                     switchIns.clear();
                     const callsBefore = calcOmSupport.calls;
-                    window.performCalculationsOM?.();
+                    qolCalcRecalculate();
                     calcOmSupport.neverCalled =
-                        calcOmAbilityMode() && calcOmSupport.ok && calcOmSupport.calls === callsBefore;
+                        calcOmAbilityMode() && !calcOmOrdered().some(mode=>qolCalcAdvanced.has(mode)) && calcOmSupport.ok && calcOmSupport.calls === callsBefore;
                     updateStatus();
                 }, 0);
             };
@@ -14728,7 +15499,7 @@ function installCalcLoadGuards(){
                 form.find('input.set-selector, select.set-selector, .forme')
                     .off('change.qolCalcOm')
                     .on('change.qolCalcOm', () => {
-                    if (!calcOmMode) return;
+                    if (!calcOmModes.size) return;
                     form.removeData('qolOmApplied');
                     form.removeData('qolOmFormKey'); // Native set reload also resets the base stats.
                     refreshForms(side);
@@ -14741,10 +15512,10 @@ function installCalcLoadGuards(){
                     refreshForms(side);
                 });
 
-                form.find('.move-selector, .move-type')
+                form.find('select.move-selector, .move-type')
                     .off('change.qolCalcOm')
                     .on('change.qolCalcOm', () => {
-                    if (calcOmSelected() !== 'camomons') return;
+                    if (!calcOmHas('camomons')) return;
                     refreshForms();
                 });
             }
@@ -14761,23 +15532,15 @@ function installCalcLoadGuards(){
             row.addEventListener('change', (event) => {
                 const input = event.target.closest('.qol-calc-om');
                 if (!input) return;
-                if (input.checked) {
-                    for (const other of row.querySelectorAll('.qol-calc-om')) {
-                        if (other !== input) other.checked = false;
-                    }
-                    for (const builtIn of group.querySelectorAll('.om-trigger:checked')) {
-                        builtIn.checked = false;
-                        window.$(builtIn).trigger('change');
-                    }
-                }
-                calcOmMode = input.checked ? input.value : '';
+                if (input.checked) calcOmModes.add(input.value);
+                else calcOmModes.delete(input.value);
                 if (calcOmAbilityMode()) {
                     installCalcOmAbilitySupport();
                     refreshForms('p1');
                     refreshForms('p2');
-                    if (calcOmMode === 'pokebilities') {
+                    if (calcOmHas('pokebilities')) {
                         calcOmLoadPsDex(() => {
-                            if (calcOmMode !== 'pokebilities') return;
+                            if (!calcOmHas('pokebilities')) return;
                             refreshForms();
                         });
                     }
@@ -14788,15 +15551,11 @@ function installCalcLoadGuards(){
             });
 
             document.addEventListener('change', (event) => {
-                if (!calcOmMode) return;
-                if (event.target.matches('.om-trigger') && event.target.checked) {
-                    calcOmMode = '';
-                    for (const input of row.querySelectorAll('.qol-calc-om')) input.checked = false;
-                    updateInlineControls();
-                    // Restore the base form before the native modifier reads it.
-                    syncForms();
+                if (!calcOmModes.size) return;
+                if (event.target.matches('.om-trigger')) {
+                    refreshForms();
                 } else if (event.target.matches('#p1 .nature, #p2 .nature')) {
-                    if (calcOmMode === 'natureswap') refreshForms();
+                    if (calcOmHas('natureswap')) refreshForms();
                 } else if (event.target.closest('.qol-calc-om-fields')) {
                     refreshForms();
                 }
@@ -14806,6 +15565,958 @@ function installCalcLoadGuards(){
         }, 250);
     }
 
+/* QOL_CALC_EXTENSIONS_START */
+/* Calculator adapter for the bundled, unmodified Showdown simulator.
+ * Inputs are snapshots; battles and Dex objects never receive saved teams.
+ */
+function createQolCalcSimulator({Dex, Battle}) {
+    const id = x => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const cardType=type=>({Bug:'Grass',Ice:'Water',Ghost:'Psychic',Fairy:'Psychic',Poison:'Dark',Ground:'Fighting',Rock:'Fighting',Flying:'Normal'})[type]||type;
+    let tcgReady=false;
+    const formats = {thecardgame:'gen9thecardgame',pokebilities:'gen9pokebilities',sharedpower:'gen9sharedpower',fullpotential:'gen9fullpotential',sharingiscaring:'gen9sharingiscaring',passiveaggressive:'gen9passiveaggressive',teraoverride:'gen9teraoverride'};
+    const rules = {crossevolution:'gen9crossevolution',inverse:'Inverse Mod',bonustype:'Bonus Type Mod',revelationmons:'Revelationmons Mod',fortemons:'gen9fortemons',categoryswap:'Category Swap Mod'};
+    function conflict(selected, candidate) {
+        const all = new Set([...selected, candidate]);
+        const mods = [...all].filter(x => formats[x]);
+        if (mods.length > 1) return `${mods.map(mode=>Dex.formats.get(formats[mode]).name.replace(/^\[Gen 9\] /,'')).join(' and ')} use different Showdown base mods; challenge rules cannot combine their scripts.`;
+        if(all.has('crossevolution')&&all.has('franticfusions'))return 'Cross Evolution and Frantic Fusions use incompatible donor transformations.';
+        if (all.has('noholdsbarred') && all.has('fullpotential')) return 'No Holds Barred and Full Potential replace the same damage formula.';
+        return '';
+    }
+    function formatFor(selected, gen=9, doubles=false) {
+        if(doubles&&selected.includes('sharingiscaring'))throw Error('Showdown Sharing is Caring currently supports singles only.');
+        const special = selected.find(x => formats[x]);
+        const base = Dex.formats.get(special ? formats[special] : 'gen'+gen+'customgame');
+        const ruleList = selected.filter(x=>rules[x]).map(x=>rules[x]);
+        const extra = selected.includes('noholdsbarred') ? Dex.formats.get('gen9noholdsbarred').actions : base.actions;
+        const hooks=Object.fromEntries(Object.entries(base).filter(([key])=>(key.startsWith('on')&&!key.startsWith('onValidate'))||key.startsWith('getShared')));
+        // Only mechanics, not a format's bans or obtainability policy, apply to calcs.
+        if(selected.includes('typesplit')){
+            const split=Dex.formats.get('gen9typesplit'),previous=hooks.onModifyMove;
+            hooks.onModifyMovePriority=split.onModifyMovePriority;
+            hooks.onModifyMove=function(...args){previous?.apply(this,args);return split.onModifyMove.apply(this,args);};
+        }
+        if(selected.includes('thecardgame')&&!tcgReady){const tcg=Dex.mod('thecardgame');void tcg.data;tcg.species.speciesCache.clear();tcg.species.allCache=null;tcgReady=true;}
+        const format = new Dex.Format({...hooks,name:base.name,mod:base.mod,gameType:doubles?'doubles':'singles',ruleset:ruleList,actions:extra});
+        Dex.forFormat(format).formats.getRuleTable(format);
+        return format;
+    }
+    function crossEvolution(baseName,donorName,fromStats,fromTypes){
+        if(!donorName)return null;
+        const base=Dex.species.get(baseName),donor=Dex.species.get(donorName),prevo=Dex.species.get(donor.prevo);
+        if(!base.exists||!base.nfe||base.battleOnly)throw Error(baseName+' cannot cross evolve.');
+        if(!donor.exists||donor.battleOnly||!donor.prevo||!prevo.exists||(!prevo.prevo!==!base.prevo))throw Error('Choose an evolution target of the next evolution stage.');
+        const stats={};for(const stat of ['hp','atk','def','spa','spd','spe'])stats[stat]=Math.max(1,Math.min(255,(fromStats||base.baseStats)[stat]+donor.baseStats[stat]-prevo.baseStats[stat]));
+        const types=(fromTypes||base.types).slice();
+        if(donor.types[0]!==prevo.types[0])types[0]=donor.types[0];
+        if(donor.types[1]!==prevo.types[1])types[1]=donor.types[1]||donor.types[0];
+        return {stats,types:[...new Set(types.filter(Boolean))],abilities:Object.values(donor.abilities),weightkg:Math.max(.1,Math.round((base.weightkg+donor.weightkg-prevo.weightkg)*10)/10)};
+    }
+    function setOf(p, moves) {
+        return {species:p.name,name:p.qolCross || p.name,ability:(!p.abilityOn&&['Intimidate','Download','Intrepid Sword','Dauntless Shield','Slow Start'].includes(p.ability))?'No Ability':p.ability || 'No Ability',item:p.item || '',level:p.level || 100,nature:p.nature || 'Serious',evs:{hp:0,atk:0,def:0,spa:0,spd:0,spe:0,...p.evs},ivs:{hp:31,atk:31,def:31,spa:31,spd:31,spe:31,...p.ivs},gender:p.gender,teraType:p.teraType || p.qolTeraType || p.types?.[0] || 'Normal',moves:moves.map(m=>typeof m==='string'?m:m.name)};
+    }
+    function calculate(a,d,move,field={},options={}) {
+        const selected=options.modes || [], gen=options.gen || 9;
+        const omitted=options.omitEffect;
+        if(omitted?.kind==='Item'){
+            const strip=input=>({...input,item:id(input.item)===id(omitted.name)?'':input.item,qolSharedItems:(input.qolSharedItems||[]).filter(name=>id(name)!==id(omitted.name))});
+            if(omitted.side==='p1')a=strip(a);else d=strip(d);
+        }
+        const isOmitted=(effect,owner)=>!!(omitted&&owner?.side?.id===omitted.side&&id(effect?.id?.replace(/^(ability|item):/,''))===id(omitted.name)&&
+            (effect?.effectType===omitted.kind||effect?.id?.startsWith(omitted.kind.toLowerCase()+':')));
+        for(const mode of selected){const why=conflict(selected.filter(x=>x!==mode),mode);if(why)throw Error(why);}
+        const format=formatFor(selected,gen,field.gameType==='Doubles');
+        const aMoves=a.moves?.length?a.moves.map(m=>typeof m==='string'?m:m.name):[move.name], dMoves=d.moves?.length?d.moves.map(m=>typeof m==='string'?m:m.name):['Splash'];
+        const aTeam=[setOf(a,aMoves)],dTeam=[setOf(d,dMoves)];
+        if(selected.includes('sharingiscaring'))for(const [team,p] of [[aTeam,a],[dTeam,d]])for(const item of p.qolSharedItems || []){if(!Dex.items.get(item).exists)throw Error('Unknown shared item: '+item);team.push({species:'Mew',ability:'Synchronize',item,moves:['Splash']});}
+        if(field.gameType==='Doubles')for(const team of [aTeam,dTeam])if(team.length<2)team.push({species:'Mew',ability:'No Ability',moves:['Splash']});
+        const b=new Battle({format,seed:[1,2,3,4]});
+        let ap,dp;
+        const effects=[],seenEffects=new Set();let tracePhase='',queriedEffects=null;
+        const fieldSources={};
+        const mechanicIds=new Set([format.id,...selected.map(mode=>id(formats[mode]||rules[mode]||('gen'+gen+mode)))]);
+        function recordEffect(effect,target,stat,action,affectedTarget=target){
+            if(omitted||!tracePhase||!effect)return;
+            // Format/rule hooks implement mechanics; they are not field
+            // conditions or printable effects, regardless of wrapper type.
+            if(mechanicIds.has(effect.id)||['Format','Rule','ValidatorRule'].includes(effect.effectType))return;
+            let kind=effect.effectType;
+            if(effect.id?.startsWith('ability:')){effect=b.dex.abilities.get(effect.id.slice(8));kind='Ability';}
+            else if(effect.id?.startsWith('item:')){effect=b.dex.items.get(effect.id.slice(5));kind='Item';}
+            else if(effect.id&&effect.id===b.field.weather)kind='Weather';
+            else if(effect.id&&effect.id===b.field.terrain)kind='Terrain';
+            else if(['brn','psn','tox','slp','frz','par'].includes(effect.id))kind='Status';
+            if(['Condition','VolatileStatus','SideCondition'].includes(kind)){const ability=b.dex.abilities.get(effect.id);if(ability.exists&&target?.hasAbility?.(ability.name)){effect=ability;kind='Ability';}else kind='Effect';}
+            if(!['Ability','Item','Weather','Terrain','Status','Effect'].includes(kind))return;
+            const side=(target?.side?.id||target?.id)==='p1'?'attacker':(target?.side?.id||target?.id)==='p2'?'defender':null;
+            const affectedSide=(affectedTarget?.side?.id||affectedTarget?.id)==='p1'?'attacker':(affectedTarget?.side?.id||affectedTarget?.id)==='p2'?'defender':side;
+            const name=kind==='Status'?effect.id:String(effect.name||effect.id||'').replace(/^ability:/,'');const key=[tracePhase,side,kind,name,stat,action,affectedSide].join('|');
+            if(!seenEffects.has(key)){seenEffects.add(key);effects.push({phase:tracePhase,side,kind,name,stat,action,affectedSide});}
+            const activation=kind==='Effect'&&target?.volatiles?.[effect.id]?.sourceEffect;
+            if(activation?.effectType==='Ability')recordEffect(activation,target);
+            const fieldKey=kind==='Weather'?'weather':kind==='Terrain'?'terrain':null,origin=fieldKey&&fieldSources[fieldKey];
+            if(origin&&origin.id===b.field[fieldKey]&&(origin.effect?.effectType==='Ability'||origin.effect?.effectType==='Item'||/^(ability|item):/.test(origin.effect?.id||'')))recordEffect(origin.effect,origin.owner);
+        }
+        const chain=b.chainModify;
+        b.chainModify=function(n,d=1){const fraction=Array.isArray(n)?n[0]/n[1]:n/d;if(fraction!==1&&tracePhase==='damage')recordEffect(this.effect,this.effectState?.target);return chain.call(this,n,d);};
+        // Observe actual handler returns as well as chainModify: STAB and
+        // several other effects replace a relay value directly (Adaptability).
+        const findHandlers=b.findEventHandlers;
+        const tracedEvents=new Set(['PrepareHit','DamagingHit','SetAbility','TryAddVolatile','ChangeBoost','TryBoost','TryEatItem','Immunity','NegateImmunity','WeatherModifyDamage','Damage','CriticalHit','ModifySTAB','ModifyBoost','ModifyWeight','BasePower','ModifyAtk','ModifySpA','ModifyDef','ModifySpD','ModifyDamage','Effectiveness','TryHit','TryPrimaryHit','ModifyType','ModifyMove','ModifyPriority']);
+        const moveView=x=>{
+            if(!x||typeof x!=='object'||x.side)return null;
+            return JSON.stringify(Object.fromEntries(Object.entries(x).filter(([key,value])=>value===null||['number','string','boolean'].includes(typeof value)||key==='flags'||Array.isArray(value)&&value.every(v=>['number','string','boolean'].includes(typeof v))).sort(([a],[b])=>a.localeCompare(b))));
+        };
+        const argumentsView=args=>JSON.stringify(args.map(moveView));
+        const mutatingEvents=new Set(['PrepareHit','ModifyMove','ModifyType','TryHit','TryPrimaryHit','TryBoost','ChangeBoost','ModifyBoost']);
+        b.findEventHandlers=function(target,event,...rest){
+            const handlers=findHandlers.call(this,target,event,...rest).filter(handler=>!isOmitted(handler.effect,handler.state?.target||handler.effectHolder));
+            if(omitted||!tracedEvents.has(event))return handlers;
+            return handlers.map(handler=>{
+                if(typeof handler.callback!=='function')return handler;
+                const holder=handler.state?.target||handler.effectHolder;
+                if(tracePhase==='damage'&&(handler.effect.effectType==='Item'||handler.effect.id?.startsWith('item:'))&&holder?.ignoringItem?.()){
+                    if(b.field.pseudoWeather.magicroom)recordEffect(b.dex.conditions.get('magicroom'),holder);
+                    else if(holder.hasAbility('Klutz'))recordEffect(b.dex.abilities.get('Klutz'),holder);
+                    else if(holder.volatiles.embargo)recordEffect(b.dex.conditions.get('embargo'),holder);
+                }
+
+                if(tracePhase==='damage'&&(handler.effect.effectType==='Ability'||handler.effect.id?.startsWith('ability:'))&&holder?.ignoringAbility?.()){
+                    for(const pokemon of b.getAllActive())if((pokemon.ability==='neutralizinggas'||pokemon.volatiles['ability:neutralizinggas'])&&!pokemon.volatiles.gastroacid)recordEffect(b.dex.abilities.get('Neutralizing Gas'),pokemon);
+                }
+
+                const callback=handler.callback;
+                return {...handler,callback:function(...args){
+                    const previousQueries=queriedEffects,queries=new Map();queriedEffects=queries;
+                    const before=mutatingEvents.has(event)?argumentsView(args):null,beforeBoosts=tracePhase==='entry'&&['ChangeBoost','TryBoost'].includes(event)?{...args[0]}:null;let value;try{value=callback.apply(this,args);}finally{queriedEffects=previousQueries;}
+                    if(tracePhase==='damage')for(const {effect,owner} of queries.values())recordEffect(effect,owner);
+                    if(tracePhase&&((typeof value==='number'&&value!==args[0])||value===false||(before!==null&&argumentsView(args)!==before))){
+                        if(tracePhase==='entry'&&['ChangeBoost','TryBoost'].includes(event)){for(const stat of ['atk','def','spa','spd','spe'])if(beforeBoosts?.[stat]!==args[0]?.[stat])recordEffect(handler.effect,handler.state?.target||handler.effectHolder,stat,!args[0]?.[stat]?'prevented':'modified');}
+                        else if(tracePhase!=='entry')recordEffect(handler.effect,handler.state?.target||handler.effectHolder);
+                    }
+                    return value;
+                }};
+            });
+        };
+        const single=b.singleEvent;
+        b.singleEvent=function(event,effect,state,target,source,sourceEffect,relay,...rest){
+            if(isOmitted(effect,state?.target||target))return relay===undefined?true:relay;
+            if(omitted)return single.call(this,event,effect,state,target,source,sourceEffect,relay,...rest);
+            const before=moveView(relay),entryBoosts=tracePhase==='entry'&&target?.boosts?{...target.boosts}:null,value=single.call(this,event,effect,state,target,source,sourceEffect,relay,...rest);
+            if(entryBoosts)for(const stat of ['atk','def','spa','spd','spe'])if(entryBoosts[stat]!==target.boosts[stat])recordEffect(effect,state?.target||target,stat,target.boosts[stat]===0?'restored':undefined,target);
+            if(tracedEvents.has(event)&&tracePhase&&((typeof relay==='number'&&value!==relay)||value===false||moveView(relay)!==before))recordEffect(effect,state?.target||target);
+            return value;
+        };
+        const add=b.add;
+        b.add=function(...args){
+            if((args[0]!=='-start'||args[2]==='typechange')&&(tracePhase!=='entry'||['-boost','-unboost'].includes(args[0]))&&(tracePhase==='residual'?['-immune','-heal','-damage']:['-start','-immune','-heal','-damage','-boost','-unboost','-activate','-enditem']).includes(args[0])){
+                const boost=['-boost','-unboost'].includes(args[0]),owner=boost&&this.effectState?.target?.side?this.effectState.target:args[1];
+                recordEffect(this.effect,owner,['-boost','-unboost'].includes(args[0])?args[2]:undefined,args[0]==='-heal'?'recovery':args[0]==='-damage'?'damage':undefined,args[1]);
+                for(const arg of args)if(typeof arg==='string'){
+                    const match=/\[from\] (ability|item): (.+)/i.exec(arg);
+                    if(match)recordEffect(match[1].toLowerCase()==='ability'?this.dex.abilities.get(match[2]):this.dex.items.get(match[2]),owner,undefined,args[0]==='-heal'?'recovery':args[0]==='-damage'?'damage':undefined,args[1]);
+                }
+            }
+            return add.apply(this,args);
+        };
+        const suppress=b.suppressingAbility;
+        b.suppressingAbility=function(target){
+            const yes=suppress.call(this,target);
+            if(yes&&tracePhase==='damage'&&this.activeMove?.ignoreAbility){
+                for(const name of ['Mold Breaker','Teravolt','Turboblaze'])if(ap.hasAbility(name))recordEffect(this.dex.abilities.get(name),ap);
+            }
+            if(!yes&&tracePhase==='damage'&&this.activeMove?.ignoreAbility&&target?.hasItem('Ability Shield'))recordEffect(this.dex.items.get('Ability Shield'),target);
+            return yes;
+        };
+        tracePhase='entry';
+        const suppressWeather=b.field.suppressingWeather;
+        b.field.suppressingWeather=function(...args){
+            const yes=suppressWeather.apply(this,args);
+            if(yes&&tracePhase==='damage'&&(b.event?.id==='WeatherModifyDamage'||queriedEffects))for(const pokemon of b.getAllActive())if(!pokemon.ignoringAbility()){
+                for(const id of [pokemon.ability,...Object.keys(pokemon.volatiles).filter(x=>x.startsWith('ability:')).map(x=>x.slice(8))]){const effect=b.dex.abilities.get(id);if(effect.suppressWeather)recordEffect(effect,pokemon);}
+            }
+            return yes;
+        };
+        for(const [method,key]of [['setWeather','weather'],['setTerrain','terrain']]){
+            const setter=b.field[method];
+            b.field[method]=function(status,source,sourceEffect,...args){
+                const origin=sourceEffect||b.effect,value=setter.call(this,status,source,sourceEffect,...args);
+                if(value)fieldSources[key]={id:this[key],effect:origin,owner:this[key+'State']?.source||source||b.event?.target};
+                return value;
+            };
+        }
+        const sourceFor = (type, original=ap) => {const source=Object.create(original);source.teraType=type || original.teraType;source.getTypes=()=>[type || original.getTypes()[0]];return source;};
+        function setup(p,input) {
+            for(const stat of ['hp','atk','def','spa','spd','spe'])if(input.rawStats?.[stat]>0){
+                if(stat==='hp')p.maxhp=p.baseMaxhp=input.rawStats.hp;
+                else p.storedStats[stat]=p.baseStoredStats[stat]=input.rawStats[stat];
+            }
+            p.hp=Math.min(p.maxhp,input.originalCurHP ?? input.curHP ?? p.maxhp);
+            for(const [stat,value] of Object.entries(input.boosts||{}))p.boosts[stat]=Math.max(-6,Math.min(6,value+(p.boosts[stat]||0)));
+            if(selected.includes('crossevolution')&&input.qolCross){const cross=crossEvolution(input.name,input.qolCross);p.species={...p.species,nfe:false,evos:[],weightkg:cross.weightkg,weighthg:Math.round(cross.weightkg*10)};p.baseSpecies=p.species;p.weighthg=p.species.weighthg;}
+            if(input.ability){p.ability=id(input.ability);p.abilityState.id=p.ability;}
+            if(input.weightkg>0){p.weighthg=Math.max(1,Math.round(input.weightkg*10));p.species={...p.species,weighthg:p.weighthg,weightkg:p.weighthg/10};}
+            p.types=selected.includes('thecardgame')?[...new Set((input.types||p.types).map(cardType))]:(input.types || p.types).slice();
+            if(selected.includes('thecardgame')){p.teraType=cardType(p.teraType);if(input.teraType)p.terastallized=cardType(input.teraType);}
+            if(selected.includes('bonustype')&&!p.types.includes(p.teraType))p.types.push(p.teraType);
+            p.status=input.status || '';p.statusState={id:p.status,target:p,source:sourceFor(options.types?.[input.qolSide+'-status']),sourceSlot:ap.getSlot(),stage:input.status==='tox'?Math.max(0,(input.toxicCounter||1)-1):0};
+            p.statusState.type=options.types?.[input.qolSide+'-status'] || ap.types[0];
+            if(input.teraType)p.terastallized=input.teraType;
+            if(input.isDynamaxed){p.addVolatile('dynamax');p.hp=Math.min(p.maxhp,(input.originalCurHP??input.rawStats.hp)*2);}
+            const activated=input.abilityOn&&p.hasAbility(input.ability);
+            if(activated && input.ability==='Flash Fire')p.addVolatile('flashfire');
+            if(activated && input.ability==='Unburden')p.addVolatile('unburden');
+            if(activated && input.ability==='Electromorphosis'){p.addVolatile('charge',p);if(p.volatiles.charge)p.volatiles.charge.sourceEffect=b.dex.abilities.get(input.ability);}
+            if(activated && input.ability==='Slow Start')p.addVolatile('slowstart');
+            if(input.alliesFainted)p.side.totalFainted=input.alliesFainted;
+            if(selected.includes('sharedpower')) for(const ability of input.qolSharedAbilities || [])p.addVolatile('ability:'+id(ability),p);
+        }
+        // Counterfactual runs disable one source without deleting/reordering the
+        // shared pool. This preserves event tie order and the other sources.
+        if(omitted){
+            const start=b.start;
+            b.start=function(...args){
+                for(const side of this.sides)for(const pokemon of side?.pokemon||[]){
+                    if(pokemon.side.id!==omitted.side||pokemon.__attributionWrapped)continue;
+                    pokemon.__attributionWrapped=true;
+                    if(omitted.kind==='Item'&&id(pokemon.item)===id(omitted.name))pokemon.item='';
+                    if(omitted.kind==='Ability'&&id(pokemon.ability)===id(omitted.name))pokemon.ability='noability';
+                    const kind=omitted.kind==='Ability'?'Ability':'Item';
+                    const has=pokemon['has'+kind],get=pokemon['get'+kind];
+                    pokemon['has'+kind]=function(names,...rest){
+                        const allowed=(Array.isArray(names)?names:[names]).filter(name=>id(name)!==id(omitted.name));
+                        return allowed.length?has.call(this,Array.isArray(names)?allowed:allowed[0],...rest):false;
+                    };
+                    pokemon['get'+kind]=function(...rest){const effect=get.apply(this,rest);return isOmitted(effect,this)?b.dex[kind==='Ability'?'abilities':'items'].get(''):effect;};
+                }
+                return start.apply(this,args);
+            };
+        }
+        b.setPlayer('p1',{name:'Attacker',team:aTeam});
+        b.setPlayer('p2',{name:'Defender',team:dTeam});
+        if(!b.started)b.start();
+        if(b.requestState==='teampreview'){b.choose('p1','team 1');b.choose('p2','team 1');}
+        ap=b.p1.pokemon[0];dp=b.p2.pokemon[0];
+        if(!ap.isActive){b.p1.active[0]=ap;ap.isActive=true;}
+        if(!dp.isActive){b.p2.active[0]=dp;dp.isActive=true;}
+        setup(ap,a);setup(dp,d);
+        if(omitted)for(const pokemon of [ap,dp])if(pokemon.side.id===omitted.side){
+            if(omitted.kind==='Item'&&id(pokemon.item)===id(omitted.name))pokemon.item='';
+            if(omitted.kind==='Ability'&&id(pokemon.ability)===id(omitted.name))pokemon.ability='noability';
+            delete pokemon.volatiles[omitted.kind.toLowerCase()+':'+id(omitted.name)];
+        }
+        for(const pokemon of [ap,dp]){
+            for(const [method,kind]of [['hasAbility','abilities'],['hasItem','items']]){
+                const original=pokemon[method];
+                pokemon[method]=function(names,...args){
+                    const value=original.call(this,names,...args);
+                    if(!omitted&&value&&queriedEffects&&tracePhase==='damage')for(const name of Array.isArray(names)?names:[names])if(original.call(this,name,...args)){
+                        const effect=b.dex[kind].get(String(name).replace(/^(ability|item):/,''));
+                        if(effect.exists)queriedEffects.set(this.side.id+'|'+kind+'|'+effect.id,{effect,owner:this});
+                    }
+                    return value;
+                };
+            }
+            const immunity=pokemon.runImmunity;
+            pokemon.runImmunity=function(source,...args){
+                const yes=immunity.call(this,source,...args),type=typeof source==='string'?source:source?.type;
+                if(tracePhase==='damage'&&type==='Ground'){
+                    const grounded=this.isGrounded();
+                    if(!yes&&grounded===null){for(const name of ['Levitate','Eelevate'])if(this.hasAbility(name))recordEffect(b.dex.abilities.get(name),this);}
+                    else if(!yes&&!this.hasType('Flying')){
+                        if(this.volatiles.magnetrise)recordEffect(b.dex.conditions.get('magnetrise'),this);
+                        else if(this.volatiles.telekinesis)recordEffect(b.dex.conditions.get('telekinesis'),this);
+                        else if(this.hasItem('Air Balloon'))recordEffect(b.dex.items.get('Air Balloon'),this);
+                    }
+                    if(yes&&b.field.pseudoWeather.gravity&&(this.hasType('Flying')||this.hasAbility('Levitate')||this.hasItem('Air Balloon')))recordEffect(b.dex.conditions.get('gravity'),this);
+                    else if(yes&&this.hasItem('Iron Ball')&&(this.hasType('Flying')||this.hasAbility('Levitate')))recordEffect(b.dex.items.get('Iron Ball'),this);
+                }
+                return yes;
+            };
+        }
+
+        const weather={Sun:'sunnyday',Rain:'raindance',Sand:'sandstorm',Snow:'snow',Hail:'hail','Harsh Sunshine':'desolateland','Heavy Rain':'primordialsea','Strong Winds':'deltastream'};
+        const terrain={Electric:'electricterrain',Grassy:'grassyterrain',Misty:'mistyterrain',Psychic:'psychicterrain'};
+        if(field.weather){b.field.setWeather(weather[field.weather],ap);b.field.weatherState.source=sourceFor(options.types?.weather || (selected.includes('passiveaggressive')?ap.types[0]:ap.teraType));}
+        else {b.field.weather='';b.field.weatherState={id:''};}
+        if(field.terrain){b.field.setTerrain(terrain[field.terrain],ap);b.field.terrainState.source=sourceFor(options.types?.terrain || ap.teraType);}
+        for(const [flag,condition] of [['isGravity','gravity'],['isWonderRoom','wonderroom'],['isMagicRoom','magicroom']])if(field[flag])b.field.addPseudoWeather(condition,ap);
+        function side(p,input) {
+            for(const [flag,effect] of [['isReflect','reflect'],['isLightScreen','lightscreen'],['isAuroraVeil','auroraveil'],['isTailwind','tailwind'],['isSR','stealthrock'],['isSeeded','leechseed'],['isSaltCured','saltcure'],['isNightmared','nightmare'],['steelsurge','gmaxsteelsurge'],['vinelash','gmaxvinelash'],['wildfire','gmaxwildfire'],['cannonade','gmaxcannonade'],['volcalith','gmaxvolcalith']])if(input?.[flag]){
+                if(['leechseed','saltcure','nightmare'].includes(effect)){p.addVolatile(effect,p===ap?dp:ap);if(p.volatiles[effect])p.volatiles[effect].source=sourceFor(options.types?.[(p===ap?a.qolSide:d.qolSide)+'-'+effect]);}
+                else {p.side.addSideCondition(effect,p===ap?dp:ap);p.side.sideConditions[effect].source=sourceFor(options.types?.[(p===ap?a.qolSide:d.qolSide)+'-'+effect]);}
+            }
+            if(input?.spikes){p.side.addSideCondition('spikes',p===ap?dp:ap);p.side.sideConditions.spikes.layers=input.spikes;p.side.sideConditions.spikes.source=sourceFor(options.types?.[(p===ap?a.qolSide:d.qolSide)+'-spikes']);}
+            for(const [flag,effect] of [['isHelpingHand','helpinghand'],['isCharge','charge'],['isProtected','protect']])if(input?.[flag])p.addVolatile(effect,p);
+        }
+        side(ap,field.attackerSide);side(dp,field.defenderSide);
+        function ally(side,ability){
+            const p=new ap.constructor({species:ability==='Flower Gift'?'Cherrim':'Mew',ability,moves:['Splash']},side);
+            p.position=side.pokemon.length;p.isActive=true;p.isStarted=true;side.pokemon.push(p);side.active.push(p);
+        }
+        for(const [side,input] of [[ap.side,field.attackerSide],[dp.side,field.defenderSide]])for(const [flag,ability] of [['isFriendGuard','Friend Guard'],['isBattery','Battery'],['isPowerSpot','Power Spot'],['isSteelySpirit','Steely Spirit'],['isFlowerGift','Flower Gift']])if(input?.[flag])ally(side,ability);
+        for(const [flag,ability] of [['isBeadsOfRuin','Beads of Ruin'],['isSwordOfRuin','Sword of Ruin'],['isTabletsOfRuin','Tablets of Ruin'],['isVesselOfRuin','Vessel of Ruin'],['isFairyAura','Fairy Aura'],['isDarkAura','Dark Aura'],['isAuraBreak','Aura Break']])if(field[flag])ally(ap.side,ability);
+        for(const [p,input] of [[ap,a],[dp,d]])if(input.abilityOn&&['Plus','Minus'].includes(input.ability))ally(p.side,input.ability==='Plus'?'Minus':'Plus');
+        for(const [p,input,opponent,side]of [[ap,a,d,field.attackerSide],[dp,d,a,field.defenderSide]]){
+            p.newlySwitched=side?.isSwitching==='out';
+            p.beingCalledBack=p.newlySwitched;
+            p.activeTurns=p.newlySwitched||opponent.ability==='Stakeout'&&opponent.abilityOn?0:1;
+        }
+        for(const [p,input] of [[ap,a],[dp,d]])if(input.boostedStat&&['protosynthesis','quarkdrive'].includes(p.ability)){p.addVolatile(p.ability,p);if(p.volatiles[p.ability])p.volatiles[p.ability].bestStat=input.boostedStat;}
+        let m=b.dex.getActiveMove(move.name);
+        m.spreadHit=field.gameType==='Doubles'&&['allAdjacent','allAdjacentFoes'].includes(m.target);
+        // The actual calc constructs moves outside createPokemon; use the selected slot.
+        const slot=options.slot ?? aMoves.findIndex(x=>id(x)===m.id);
+        m.qolSlot=slot;
+        b.activeMove=m;b.activePokemon=ap;b.activeTarget=dp;
+        tracePhase='damage';
+        if(m.id==='naturepower'){
+            const caller=m,priority=b.runEvent('ModifyPriority',ap,dp,caller,caller.priority);
+            let called;const useMove=b.actions.useMove;
+            b.actions.useMove=function(name){called=b.dex.getActiveMove(name);};
+            try{b.singleEvent('TryHit',caller,{},dp,ap,caller);}finally{b.actions.useMove=useMove;}
+            if(called){m=called;m.qolCalledFrom=caller.name;m.priority=priority;m.pranksterBoosted=caller.pranksterBoosted;b.activeMove=m;}
+        }
+        const originalType=m.type;
+        b.singleEvent('ModifyType',m,null,ap,dp,m,m);b.runEvent('ModifyType',ap,dp,m,m);
+        if(m.type!==originalType&&ap.getAbility().onModifyType)recordEffect(ap.getAbility(),ap);
+        b.singleEvent('ModifyMove',m,null,ap,dp,m,m);b.runEvent('ModifyMove',ap,dp,m,m);
+        if(selected.includes('revelationmons') && !m.qolCalledFrom && slot>=0 && ap.types[slot] && !['judgment','multiattack','naturalgift','revelationdance','technoblast','terrainpulse','weatherball'].includes(m.id))m.type=ap.types[slot];
+
+        m.willCrit=!!move.isCrit;m.critRatio=0;
+        if(!m.qolCalledFrom&&Number.isFinite(move.overrides?.basePower)){m.basePower=move.overrides.basePower;if(m.id==='ragefist')m.basePowerCallback=()=>move.overrides.basePower;}
+        if(move.bp && !m.basePowerCallback && !selected.includes('fortemons'))m.basePower=move.bp;
+        if(!selected.includes('revelationmons') && !selected.includes('fortemons') && move.type && m.type===b.dex.moves.get(move.name).type)m.type=selected.includes('thecardgame')?cardType(move.type):move.type;
+        const dynamicCategory=['photongeyser','lightthatburnsthesky','shellsidearm','terablast'];
+        if(!m.qolCalledFrom&&!selected.includes('typesplit')&&m.category!=='Status'&&move.overrides?.category&&(!dynamicCategory.includes(m.id)||move.category!==b.dex.moves.get(move.name).category))m.category=move.category;
+        if(move.usedTimes)ap.volatiles.metronome={id:'metronome',numConsecutive:move.usedTimes-1};
+        if(move.timesUsed)ap.volatiles.rollout={id:'rollout',hitCount:move.timesUsed-1};
+        if(move.isZ)m.isZ=true;
+        tracePhase='damage';
+        // A damage calculation has no real turn queue. Preserve the native
+        // calculator's speed-order convention (ties count as moving last),
+        // rather than making every target look as if it has already moved.
+        // The surrogate is queried by Analytic and order-dependent moves.
+        const attackerFirst=ap.getActionSpeed()>dp.getActionSpeed();
+        const willMove=b.queue.willMove;
+        b.queue.willMove=function(pokemon){
+            if(pokemon===dp){
+                const forceAnalytic=/^(ability:)?analytic$/.test(b.effect?.id||'')&&a.ability==='Analytic'&&a.abilityOn;
+                return attackerFirst&&!dp.newlySwitched&&!forceAnalytic?{choice:'move',pokemon:dp}:null;
+            }
+            return willMove.call(this,pokemon);
+        };
+        const priority=m.priority;m.priority=b.runEvent('ModifyPriority',ap,dp,m,m.priority);
+        if(m.priority!==priority&&ap.getAbility().onModifyPriority)recordEffect(ap.getAbility(),ap);
+        const prepared=b.singleEvent('PrepareHit',m,{},dp,ap,m)&&b.runEvent('PrepareHit',ap,dp,m);
+        const canHit=prepared&&!(gen>=7&&m.pranksterBoosted&&!b.dex.getImmunity('prankster',dp))&&b.runEvent('TryHit',dp,ap,m) && b.runEvent('TryPrimaryHit',dp,ap,m);
+        const originalEatItem=dp.eatItem;
+        // Native item use is evaluated in a fresh state for each random roll.
+        // This retains Unnerve, Ripen and berry callbacks rather than faking a successful eat.
+        const hits=m.multihitType==='parentalbond'?2:m.multihit?(move.hits || (Array.isArray(m.multihit)?m.multihit[1]:m.multihit)):1;
+        const rolls=[];
+        // A Forte can add guaranteed self boosts, defense drops, or item removal
+        // between hits. Evaluate those native hit handlers, restoring both sides
+        // before every roll so boosts and consumed items cannot leak across rolls.
+        const stateful=hits>1;
+        const copyEffects=states=>Object.fromEntries(Object.entries(states).map(([key,value])=>[key,{...value}]));
+        const initial=[ap,dp].map(p=>({values:{...p},storedStats:{...p.storedStats},baseStoredStats:{...p.baseStoredStats},hp:p.hp,item:p.item,ability:p.ability,boosts:{...p.boosts},types:p.types.slice(),status:p.status,statusState:{...p.statusState},itemState:{...p.itemState},abilityState:{...p.abilityState},volatiles:copyEffects(p.volatiles),m:{...p.m,sharedItemsUsed:[...(p.m.sharedItemsUsed||[])]},faintQueued:p.faintQueued}));
+        const restore=()=>{for(const [index,p] of [ap,dp].entries()){const saved=initial[index];for(const key of Object.keys(p))if(!(key in saved.values))delete p[key];Object.assign(p,saved.values,{storedStats:{...saved.storedStats},baseStoredStats:{...saved.baseStoredStats},boosts:{...saved.boosts},types:saved.types.slice(),statusState:{...saved.statusState},itemState:{...saved.itemState},abilityState:{...saved.abilityState},volatiles:copyEffects(saved.volatiles),m:{...saved.m,sharedItemsUsed:[...(saved.m.sharedItemsUsed||[])]},faintQueued:saved.faintQueued,fainted:false});}b.faintQueue=[];m.selfDropped=false;m.totalDamage=0;};
+        const chance=b.randomChance;
+        if(stateful){b.randomChance=(n,d)=>n>=d;dp.eatItem=originalEatItem;}
+        const rollLogLength=b.log.length,rollSentLogPos=b.sentLogPos;
+        for(let roll=85;roll<=100;roll++){
+            restore();b.log.length=rollLogLength;b.sentLogPos=rollSentLogPos;
+            let total=0;
+            b.randomizer=n=>Math.floor(n*roll/100);
+            for(let hit=1;hit<=hits;hit++){
+                m.hit=hit;const damage=canHit?(Number(b.actions.getDamage(ap,dp,m,true))||0):0;total+=damage;m.totalDamage=total;
+                if(stateful&&hit<hits&&damage>0){
+                    // A damage calc reports the chosen full hit count, including overkill.
+                    // Keep a hypothetical target alive for between-hit modifiers.
+                    b.damage(Math.min(damage,Math.max(0,dp.hp-1)),dp,ap,m);
+                    b.runEvent('Hit',dp,ap,m);
+                    b.runEvent('DamagingHit',dp,ap,m,damage);
+                    if(m.self)b.actions.selfDrops([dp],ap,m,m);
+                    const guaranteed=(m.secondaries||[]).filter(secondary=>secondary.chance===100);
+                    if(guaranteed.length)b.actions.secondaries([dp],ap,m,{...m,secondaries:guaranteed});
+                    b.singleEvent('AfterHit',m,{},dp,ap,m);
+                }
+            }
+            rolls.push(total);
+        }
+        restore();b.log.length=rollLogLength;b.sentLogPos=rollSentLogPos;
+        if(stateful)b.randomChance=chance;
+        // Overflow can wrap later RNG rolls below earlier ones. Preserve all
+        // sixteen outcomes, ordered for the calculator's endpoint-based range.
+        rolls.sort((a,b)=>a-b);
+        dp.eatItem=originalEatItem;
+        if(rolls.some(x=>x>0)&&m.category==='Physical'&&ap.status==='brn'&&!ap.hasAbility('Guts')&&(gen<6||m.id!=='facade'))recordEffect(b.dex.conditions.get('brn'),ap);
+        tracePhase='';
+        // NHB combines boosted stats before move-specific ability modifiers.
+        // getStat's modified path sends null as the move, which Ruin abilities cannot use.
+        const stats={offense:ap.getStat('atk',false,true)+ap.getStat('spa',false,true),resilience:dp.getStat('def',false,true)+dp.getStat('spd',false,true)};
+        const contextualStat=stat=>b.runEvent('Modify'+({atk:'Atk',def:'Def',spa:'SpA',spd:'SpD',spe:'Spe'})[stat],ap,dp,m,ap.calculateStat(stat,ap.boosts[stat],1,ap));
+        const offenseStat=selected.includes('fullpotential')?['atk','def','spa','spd','spe'].sort((x,y)=>contextualStat(y)-contextualStat(x))[0]:m.overrideOffensiveStat || (m.category==='Physical'?'atk':'spa');
+        b.activeMove=null;b.activePokemon=null;b.activeTarget=null;
+        // Ask the format's own conditions/items for entry and end-of-turn HP changes.
+        const savedHP=dp.hp;
+        tracePhase='hazard';
+        if((field.defenderSide?.isSR||field.defenderSide?.spikes||field.defenderSide?.steelsurge)&&dp.hasItem('Heavy-Duty Boots'))recordEffect(b.dex.items.get('Heavy-Duty Boots'),dp);
+        for(const effect of ['stealthrock','spikes','gmaxsteelsurge'])if(dp.side.sideConditions[effect])b.singleEvent('SwitchIn',b.dex.conditions.get(effect),dp.side.sideConditions[effect],dp);
+        const hazards=Math.max(0,savedHP-dp.hp);dp.hp=savedHP;tracePhase='';
+        const recoilAmounts=()=>m.recoil?rolls.map(n=>{ap.hp=ap.maxhp;const before=ap.hp;b.actions.applyRecoilDamage(Math.min(n,savedHP),m,ap);return before-ap.hp;}):rolls.map(()=>0);
+        // Damage-only attribution needs no hypothetical residual branches,
+        // snapshots of every effect, or another round of contributor tracing.
+        if(options.attributionPhase==='damage')return {rolls,attacker:ap,defender:dp,hazards,recoil:recoilAmounts()};
+        const copyStates=states=>Object.fromEntries(Object.entries(states).map(([k,v])=>[k,{...v}]));
+        const saved=[ap,dp].map(p=>({values:{...p},storedStats:{...p.storedStats},baseStoredStats:{...p.baseStoredStats},types:p.types.slice(),moveSlots:p.moveSlots.map(slot=>({...slot})),hp:p.hp,item:p.item,lastItem:p.lastItem,usedItemThisTurn:p.usedItemThisTurn,status:p.status,statusState:{...p.statusState},itemState:{...p.itemState},abilityState:{...p.abilityState},boosts:{...p.boosts},volatiles:copyStates(p.volatiles),m:{...p.m,sharedItemsUsed:[...(p.m.sharedItemsUsed||[])]},fainted:p.fainted,faintQueued:p.faintQueued,isActive:p.isActive}));
+        const sideStates=[ap,dp].map(p=>({sideConditions:copyStates(p.side.sideConditions),pokemonLeft:p.side.pokemonLeft,totalFainted:p.side.totalFainted,faintedThisTurn:p.side.faintedThisTurn,faintedLastTurn:p.side.faintedLastTurn}));
+        const weatherState={...b.field.weatherState},terrainState={...b.field.terrainState},pseudoWeather=copyStates(b.field.pseudoWeather),weatherId=b.field.weather,terrainId=b.field.terrain;
+        // These are independent hypothetical end-of-turn branches, not a live
+        // battle. Discard each branch's protocol output and event bookkeeping.
+        // Keeping its log eventually trips Showdown's 1000-unsent-line guard.
+        const bookkeeping={ended:b.ended,winner:b.winner,eventDepth:b.eventDepth,event:b.event,effect:b.effect,effectState:b.effectState,sentLogPos:b.sentLogPos};
+        const logLength=b.log.length,inputLogLength=b.inputLog.length,seed=b.prng.getSeed();
+        const residualCache=new Map();
+        function restoreResidual(){
+            for(const [index,p] of [ap,dp].entries()){
+                const state=saved[index];Object.assign(p,state.values,{hp:state.hp,item:state.item,lastItem:state.lastItem,usedItemThisTurn:state.usedItemThisTurn,status:state.status,storedStats:{...state.storedStats},baseStoredStats:{...state.baseStoredStats},types:state.types.slice(),moveSlots:state.moveSlots.map(slot=>({...slot})),statusState:{...state.statusState},itemState:{...state.itemState},abilityState:{...state.abilityState},boosts:{...state.boosts},volatiles:copyStates(state.volatiles),m:{...state.m,sharedItemsUsed:[...state.m.sharedItemsUsed]}});
+                Object.assign(p.side,{...sideStates[index],sideConditions:copyStates(sideStates[index].sideConditions)});
+            }
+            b.field.weather=weatherId;b.field.terrain=terrainId;b.field.weatherState={...weatherState};b.field.terrainState={...terrainState};b.field.pseudoWeather=copyStates(pseudoWeather);
+            Object.assign(b,bookkeeping);b.faintQueue=[];b.log.length=logLength;b.inputLog.length=inputLogLength;b.prng.setSeed(seed);
+        }
+        function residualAt(hp,turn=1){
+            const key=hp+'|'+turn;
+            if(residualCache.has(key))return residualCache.get(key);
+            restoreResidual();
+            dp.hp=hp;if(dp.status==='tox')dp.statusState.stage=Math.min(14,(saved[1].statusState.stage||0)+turn-1);
+            try {
+                tracePhase='residual';b.fieldEvent('Residual');
+                const delta=dp.hp-hp;
+                if(residualCache.size<4096)residualCache.set(key,delta);
+                return delta;
+            } finally { tracePhase='';restoreResidual(); }
+        }
+        const residual=residualAt(savedHP);
+        const recoil=recoilAmounts();
+
+        const result={rolls,move:m,battle:b,attacker:ap,defender:dp,stats,offenseStat,hazards,residual,residualAt,recoil,effects};
+        // Handler execution and successful hasAbility/hasItem queries are only
+        // candidates. Confirm attribution lazily for the selected description,
+        // never for every move in the background or for a probe's own trace.
+        const attribution=new Map();
+        result.contributes=function(effect){
+            if(!['Ability','Item'].includes(effect.kind)||!effect.side)return true;
+            const key=effect.side+'|'+effect.kind+'|'+effect.name;
+            const phase=effect.phase==='residual'?'residual':'damage';
+            const entry=attribution.get(key)||{};
+            if(entry[phase]===undefined){
+                const without=calculate(a,d,move,field,{...options,attributionPhase:phase,omitEffect:{side:effect.side==='attacker'?'p1':'p2',kind:effect.kind,name:effect.name}});
+                const signature=r=>JSON.stringify([r.rolls,r.hazards,r.recoil,r.attacker.maxhp,r.defender.maxhp]);
+                entry.damage=signature(result)!==signature(without);
+                if(phase==='residual'){
+                    const hp=Math.max(1,Math.floor(dp.maxhp/2));
+                    entry.residual=result.residualAt(hp,1)!==without.residualAt(hp,1)||result.residualAt(hp,2)!==without.residualAt(hp,2);
+                }
+                attribution.set(key,entry);
+            }
+            return entry[phase];
+        };
+        return result;
+    }
+    return {calculate,conflict,formatFor,crossEvolution};
+}
+if(typeof module!=='undefined'&&module.exports)module.exports=createQolCalcSimulator;
+
+/* Format native calculator descriptions with relevant OM explanations.
+ * Descriptions reuse cached simulator attribution for immutable snapshots.
+ */
+function createQolCalcDescriber({getDex,simulate}) {
+    const abbreviations={mnm:'MnM',tiershift:'TS',scalemons:'Scale',thecardgame:'TCG',typesplit:'TSplit',crossevolution:'CE',inverse:'Inverse',bonustype:'BT',fullpotential:'FP',noholdsbarred:'NHB',passiveaggressive:'PA',fortemons:'Forte',sharingiscaring:'SiC',teraoverride:'TO',pokebilities:'Poke',badnboosted:'BnB',camomons:'Camo',revelationmons:'Rev',categoryswap:'CS',flipped:'Flip',reevolution:'Reevo','350cup':'350',natureswap:'NS',franticfusions:'FF',godlygift:'GG',sharedpower:'SP'};
+    const statNames={atk:'Atk',def:'Def',spa:'SpA',spd:'SpD',spe:'Spe',hp:'HP'};
+    const unique=xs=>[...new Set(xs.filter(Boolean))];
+    const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+    function decorate(result,details,context) {
+        if(result.__qolDescription)return result;
+        result.__qolDescription=true;
+        const original=result.fullDesc.bind(result),dex=getDex?.();
+        const active=context.activeMods||context.modes||[];
+        let base,overrideComparison;
+        const descriptions=new Map();
+        function teraDifference(){
+            if(overrideComparison!==undefined)return overrideComparison;
+            if(!details||!context.modes.includes('teraoverride'))return overrideComparison=false;
+            const normal=simulate(context.a,context.d,context.move,context.field,{gen:context.gen,modes:context.modes.filter(m=>m!=='teraoverride'),types:context.types});
+            return overrideComparison=!same(normal.rolls,details.rolls)||normal.hazards!==details.hazards||normal.residual!==details.residual;
+        }
+        const modifiedCallback=(actual,normal)=>Object.keys(actual).some(key=>key.startsWith('on')&&typeof actual[key]==='function'&&String(actual[key])!==String(normal[key]));
+        result.fullDesc=result.desc=function(...args){
+            const descriptionKey=JSON.stringify(args);
+            if(descriptions.has(descriptionKey))return descriptions.get(descriptionKey);
+            if(!base)base={...result.rawDesc};
+            Object.assign(result.rawDesc,base);
+            const ko=details?result.kochance():null;
+            const raw=result.rawDesc,actual=details?.move||result.move,moveNotes=[],afterNotes=[];
+            const nativeMove=dex?.moves.get(actual.qolCalledFrom?actual.name:context.move.name),moveId=String(actual.id||actual.name).toLowerCase().replace(/[^a-z0-9]/g,'');
+            const damageEffects=details?.effects.filter(e=>{
+                if(e.name==='Aura Break'&&!details.effects.some(other=>other.phase==='damage'&&['Dark Aura','Fairy Aura'].includes(other.name)))return false;
+                if(e.phase==='damage'||e.phase==='hazard')return true;
+                if(e.phase!=='entry'||!e.stat||!e.side)return false;
+                const affected=e.affectedSide||e.side,input=affected==='attacker'?context.a:context.d,pokemon=affected==='attacker'?details.attacker:details.defender;
+                const stats=context.modes.includes('noholdsbarred')?(affected==='attacker'?['atk','spa']:['def','spd']):affected==='attacker'?[details.offenseStat]:[actual.overrideDefensiveStat||(actual.category==='Physical'?'def':'spd')];
+                return stats.includes(e.stat)&&(['prevented','restored','modified'].includes(e.action)||pokemon.boosts[e.stat]!== (input.boosts?.[e.stat]||0));
+            }).filter(e=>!details.contributes||details.contributes(e))||[];
+            if(damageEffects.some(e=>e.kind==='Weather'))raw.weather=context.field.weather||({sunnyday:'Sun',raindance:'Rain',snow:'Snow',sandstorm:'Sand',hail:'Hail',desolateland:'Harsh Sunshine',primordialsea:'Heavy Rain',deltastream:'Strong Winds'})[details.battle.field.weather];
+            if(damageEffects.some(e=>e.kind==='Terrain'))raw.terrain=context.field.terrain||details.battle.field.terrain.replace(/terrain$/,'').replace(/^./,x=>x.toUpperCase());
+            if(details)raw.isCritical=!!details.defender.getMoveHitData(actual).crit;
+            if(details)raw.isBurned=damageEffects.some(e=>e.kind==='Status'&&e.side==='attacker'&&e.name==='brn');
+            if(details){
+                for(const [key,name]of [['isReflect','Reflect'],['isLightScreen','Light Screen'],['isAuroraVeil','Aurora Veil'],['isHelpingHand','Helping Hand'],['isCharge','Charge']])raw[key]=damageEffects.some(e=>e.kind==='Effect'&&e.name.toLowerCase().replace(/ /g,'')===name.toLowerCase().replace(/ /g,''));
+                if(damageEffects.some(e=>['Air Lock','Cloud Nine'].includes(e.name)))delete raw.weather;
+            }
+            if(context.modes.includes('natureswap'))for(const key of ['attackEVs','defenseEVs'])if(raw[key])raw[key]=raw[key].replace(/-(?= [A-Z])/,'');
+            const moveTypeChanged=nativeMove?.exists&&actual.type!==nativeMove.type;
+            if(moveTypeChanged){
+                const mapped=({Bug:'Grass',Ice:'Water',Ghost:'Psychic',Fairy:'Psychic',Poison:'Dark',Ground:'Fighting',Rock:'Fighting',Flying:'Normal'})[nativeMove.type]||nativeMove.type;
+                const why=context.modes.includes('thecardgame')&&actual.type===mapped?'TCG':context.modes.includes('revelationmons')?'Revelationmons':'Type';
+                moveNotes.push(actual.type);
+            }
+            // Report category transformations only when the selected rule changed it.
+            if(nativeMove?.exists&&nativeMove.category!=='Status'&&actual.category!==nativeMove.category&&actual.category!=='Status'){
+                const why=context.modes.includes('typesplit')?'Type Split':context.modes.includes('categoryswap')?'Category Swap':'Category';
+                if(context.modes.includes('typesplit'))moveNotes.unshift(actual.category);
+            }
+            if(details&&context.modes.includes('teraoverride')&&teraDifference()){
+                const overrideType=context.a.qolTeraType||context.a.teraType;
+                // Freeze-Dry's own type interaction can stay unchanged even
+                // while Tera Override changes a separate ability in this calc.
+                const freezeDryChanged=moveId!=='freezedry'||details.defender.getTypes().reduce((sum,type)=>sum+(type==='Water'?1:details.battle.dex.getEffectiveness(actual.type,type)),0)!==details.defender.getTypes().reduce((sum,type)=>sum+(type===overrideType?1:details.battle.dex.getEffectiveness(actual.type,type)),0);
+                if(nativeMove?.exists&&freezeDryChanged&&modifiedCallback(details.battle.dex.moves.get(actual.id),nativeMove))moveNotes.push('Tera Override: '+overrideType);
+                for(const key of ['weather','terrain'])if(context.field[key]&&context.types?.[key]&&details.effects.some(e=>e.kind===(key==='weather'?'Weather':'Terrain')&&(e.phase==='damage'||ko.n!==1&&e.side==='defender')))afterNotes.push('Tera Override '+key+': '+context.types[key]);
+            }
+            for(const [side,p,input]of [['attacker',result.attacker,context.a],['defender',result.defender,context.d]]){
+                const observed=damageEffects.filter(e=>e.side===side&&e.kind==='Ability').map(e=>{
+                    if(context.modes.includes('teraoverride')&&teraDifference()&&modifiedCallback(details.battle.dex.abilities.get(e.name),dex.abilities.get(e.name)))return e.name+' (Tera Override: '+(input.qolTeraType||input.teraType)+')';
+                    return e.name;
+                });
+                const key=side+'Ability',native=raw[key];
+                if(details)raw[key]=unique(observed).sort((a,b)=>a.localeCompare(b)).join(' ')||undefined;
+                else if(observed.length)raw[key]=unique([...(native||'').split(' + '),...observed]).join(' ');
+                const natural=dex?.species.get(p.name);
+                const typed=(details?(side==='attacker'?details.attacker:details.defender).getTypes():input.types).filter(t=>t&&t!=='???'&&t!=='(none)');
+                const labels=[];
+                if(natural?.exists&&!same(typed,natural.types)&&!p.teraType)labels.push(typed.join('/'));
+                const relevant=side==='attacker'?(details?.offenseStat||(actual.category==='Physical'?'atk':'spa')):(actual.overrideDefensiveStat||(actual.category==='Physical'?'def':'spd'));
+                const notes=[];
+                if(input.qolCross)notes.push('CE: '+input.qolCross);
+                const fusion=(input.qolFormTrace||[]).find(t=>t.mod==='franticfusions'&&t.source);
+                if(fusion)notes.push('Fusion: '+fusion.source);
+                const shared=unique(damageEffects.filter(e=>e.side===side&&e.kind==='Item').map(e=>e.name));
+                if(details&&context.modes.includes('fortemons')&&dex?.moves.get(input.item).exists&&details.contributes({kind:'Item',name:input.item,side,phase:'damage'}))shared.push(input.item);
+                if(details)raw[side+'Item']=unique(shared).sort((a,b)=>a.localeCompare(b)).join(' ')||undefined;
+                if(['lowkick','grassknot','heavyslam','heatcrash','skydrop'].includes(moveId)){
+                    if(side==='defender'||['heavyslam','heatcrash'].includes(moveId)){
+                        const pokemon=details?(side==='attacker'?details.attacker:details.defender):null;
+                        notes.push((pokemon?pokemon.getWeight()/10:input.weightkg)+' kg');
+                    }
+                }
+                raw[side+'Name']=[...labels,base[side+'Name']||p.name].join(' ')+(notes.length?' ('+unique(notes).join('; ')+')':'');
+            }
+            if(details&&context.modes.includes('noholdsbarred')){
+                raw.attackEVs=details.stats.offense+' Offense';raw.defenseEVs=details.stats.resilience+' Resilience';
+            }
+            if(actual.qolCalledFrom)raw.moveName=actual.qolCalledFrom+' ('+actual.name+')';
+            if(moveNotes.length){raw.moveName=(actual.qolCalledFrom?raw.moveName:base.moveName||result.move.name)+' ('+moveNotes.join(')(')+')';delete raw.moveType;}
+            else if(context.modes.includes('revelationmons'))delete raw.moveType;
+            let text;
+            if(result.range()[1]===0){
+                // Native formatter's KO helper rejects zero-damage attacks.
+                // Skip that helper while keeping its ordinary description builder.
+                const category=result.move.category;try{result.move.category='Status';text=original(...args);}finally{result.move.category=category;}
+            }else text=original(...args);
+            if(ko){
+                let cause=ko.text.replace(/ after hazards \/ end-of-turn effects$/,'');
+                const sources=[];
+                if(details.hazards){for(const [flag,name]of [['isSR','Stealth Rock'],['spikes','Spikes'],['steelsurge','Steelsurge']])if(context.field.defenderSide?.[flag])sources.push((context.modes.includes('passiveaggressive')&&context.types?.[context.d.qolSide+'-'+(flag==='isSR'?'stealthrock':flag)]?context.types[context.d.qolSide+'-'+(flag==='isSR'?'stealthrock':flag)]+' ':'')+name+' damage');}
+                const residualEffects=ko.n===1?[]:details.effects.filter(e=>e.phase==='residual'&&e.side==='defender'&&(!details.contributes||details.contributes(e)));
+                if(ko.n!==1)for(const e of residualEffects){
+                    if(!e.action&&residualEffects.some(other=>other.kind===e.kind&&other.name===e.name&&other.action))continue;
+                    if(e.action&&e.kind!=='Status')sources.push(e.name+' '+e.action);
+                    else if(e.kind==='Item')sources.push(e.name+(e.name==='Leftovers'||e.name==='Black Sludge'&&details.defender.hasType('Poison')?' recovery':' damage'));
+                    else if(e.kind==='Ability')sources.push(e.name);
+                    else if(e.kind==='Status')sources.push((context.modes.includes('passiveaggressive')&&context.types?.[context.d.qolSide+'-status']?context.types[context.d.qolSide+'-status']+' ':'')+(({brn:'burn damage',psn:'poison damage',tox:'toxic damage'})[e.name]||e.name));
+                    else if(e.kind==='Weather'||e.kind==='Effect'||e.kind==='Terrain')sources.push(e.name+' damage');
+                }
+                if(sources.length)cause+=' after '+unique(sources).join(' + ');
+                text=text.split(' -- ')[0]+' -- '+cause;
+            }
+            // Conditions are first-class contributors too: screens, rooms,
+            // Helping Hand, Charge and other native handlers must not disappear.
+            const named=damageEffects.filter(e=>e.kind==='Effect').map(e=>e.name);
+            for(const name of unique(named))if(name&&!text.toLowerCase().includes(name.toLowerCase()))afterNotes.push(name);
+            if(active.length&&!text.includes(' -- '))text+=' -- '+(result.range()[1]===0?'does not deal damage':'not a 9HKO');
+            if(afterNotes.length)text+=' ['+unique(afterNotes).join('; ')+']';
+
+            descriptions.set(descriptionKey,text);
+            return text;
+        };
+        const tags=unique(active.map(m=>abbreviations[m]));
+        result.qolModSuffix=tags.length?' ['+tags.join(' + ')+']':'';
+        result.qolCopyDesc=(...args)=>result.fullDesc(...args)+(typeof qolCalcCopyFormatList==='function'&&!qolCalcCopyFormatList()?'':result.qolModSuffix);
+        return result;
+    }
+    return {decorate,abbreviations};
+}
+if(typeof module!=='undefined'&&module.exports)module.exports=createQolCalcDescriber;
+
+    const qolEverythingExcludedAbilities=new Set(['neutralizinggas','noability','truant','slowstart','defeatist','stall','klutz','normalize','colorchange','wimpout','emergencyexit']);
+    const qolEverythingExcludedItems=new Set(['flameorb','toxicorb','stickybarb','blacksludge','ironball','laggingtail','fullincense','ringtarget','machobrace','poweranklet','powerband','powerbelt','powerbracer','powerlens','powerweight']);
+    function qolCalcEverything(kind){
+        if(!qolCalcEngine)return [];
+        const dex=qolCalcEngine.dex;
+        return (kind==='abilities'?dex.abilities.all():dex.items.all()).filter(x=>x.exists&&x.gen<=calcOmGenNumber()&&x.isNonstandard!=='CAP'&&x.isNonstandard!=='Future'&&(kind==='abilities'?x.rating>=0&&!qolEverythingExcludedAbilities.has(x.id):!qolEverythingExcludedItems.has(x.id))).map(x=>x.name).sort((a,b)=>a.localeCompare(b));
+    }
+    // The simulator is evaluated in an explicit private global scope. Never replace
+    // window.process/global, and never send calculator inputs to a server.
+    let qolCalcEngine=null, qolCalcLoadError='', qolCalcCache=new Map();
+    async function loadQolCalcEngine() {
+        try {
+            const bytes=Uint8Array.from(atob(await localSimulatorPayload()),c=>c.charCodeAt(0));
+            let source=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+            source=source.replace("new Function('module','exports','require','__filename','__dirname',SIM_FILES[key])(module,module.exports,n=>load(n,key),key,dirname(key))", "new Function('module','exports','require','__filename','__dirname','globalThis','process','global','setImmediate','clearImmediate',SIM_FILES[key])(module,module.exports,n=>load(n,key),key,dirname(key),globalThis,globalThis.process,globalThis,globalThis.setImmediate,globalThis.clearImmediate)");
+            const scope={crypto:window.crypto};
+            const engine=new Function('globalThis','self',source+'\nreturn {Dex,Battle:load("/ps/sim/battle").Battle};')(scope,{postMessage(){}});
+            qolCalcEngine=createQolCalcSimulator(engine);
+            qolCalcEngine.dex=engine.Dex;
+            document.dispatchEvent(new Event('qol-calc-engine-ready'));
+        } catch(error){qolCalcLoadError=String(error.message || error);console.error(LOG,'Calculator simulator initialization failed',error);}
+    }
+    const qolCalcAdvanced=new Set(['thecardgame','typesplit','crossevolution','inverse','bonustype','fullpotential','noholdsbarred','passiveaggressive','fortemons','sharingiscaring','teraoverride','revelationmons']);
+    const qolCalcTypes=['Normal','Fire','Water','Electric','Grass','Ice','Fighting','Poison','Ground','Flying','Psychic','Bug','Rock','Ghost','Dragon','Dark','Steel','Fairy','Stellar'];
+    function qolCalcTypeInputs(){
+        const types=Object.fromEntries([...document.querySelectorAll('.qol-effect-type:not([hidden]) [data-qol-effect-type]')].map(el=>[el.dataset.qolEffectType,el.value]).filter(([,value])=>value));
+        if(calcOmHas('teraoverride')||calcOmHas('passiveaggressive')){
+            for(const [effect,auto] of [['weather',window.lastAutoWeather],['terrain',window.lastAutoTerrain]])if(!types[effect]){
+                const current=document.querySelector(`input[name="${effect}"]:checked`)?.value;
+                if(!current)continue;
+                const index=Math.max(0,(auto||[]).indexOf(current));
+                types[effect]=document.querySelector(`#p${index+1} .${calcOmHas('teraoverride')?'teraType':'type1'}`)?.value;
+            }
+        }
+        return types;
+    }
+    function qolCalcSharedItems(side){
+        if(!calcOmHas('sharingiscaring'))return [];
+        const group=document.querySelector('#qol-items-'+side);
+        return [...new Set([...JSON.parse(group?.dataset.items || '[]'),...String(group?.querySelector('select')?.value || '').split(',').map(x=>x.trim()).filter(Boolean)])];
+    }
+    function qolCalcPreserveResultSelection(){
+        let chosen=null;
+        document.addEventListener('click',event=>{
+            if(event.target.matches?.('.result-move'))chosen=event.target.id;
+        },true);
+        // A new input edit may choose a new best result. A queued calculation
+        // from an earlier edit may not undo a more recent result-button click.
+        window.$(document).on('change.qolCalcSelection','#p1 input,#p1 select,#p2 input,#p2 select,.field-info input,.field-info select,.gen',()=>{chosen=null;});
+        const calculate=window.performCalculationsOM;
+        window.performCalculationsOM=function(...args){
+            const selected=chosen,result=calculate.apply(this,args);
+            const input=selected&&selected===chosen?document.getElementById(selected):null;
+            if(input&&!input.checked){
+                input.checked=true;
+                window.stickyMoves?.setSelectedMove(selected);
+                window.$(input).trigger('change');
+            }
+            return result;
+        };
+    }
+    function qolCalcRecalculate(){
+        const selected=document.querySelector('.result-move:checked');
+        const result=window.performCalculationsOM?.();
+        // Native calculations pick the strongest move. A delayed OM refresh
+        // must not undo a move the user just selected while data was loading.
+        if(selected?.isConnected&&!selected.checked){
+            selected.checked=true;
+            window.stickyMoves?.setSelectedMove(selected.id);
+            window.$(selected).trigger('change');
+        }
+        return result;
+    }
+    let qolCalcRefreshQueued=false;
+    function qolCalcRefresh(){
+        // The key already contains every input snapshot. Retain unchanged
+        // moves and attribution, and coalesce duplicate change handlers.
+        if(qolCalcRefreshQueued)return;
+        qolCalcRefreshQueued=true;
+        window.setTimeout(()=>{qolCalcRefreshQueued=false;qolCalcRecalculate();},0);
+    }
+    function qolCalcCompatibility() {
+        for(const input of document.querySelectorAll('.qol-calc-om')){
+            const fusionConflict=(input.value==='crossevolution'&&calcOmHas('franticfusions'))||(input.value==='franticfusions'&&calcOmHas('crossevolution'));
+            const why=!input.checked && (fusionConflict?'Cross Evolution and Frantic Fusions cannot be combined.':(input.value==='sharingiscaring'&&document.querySelector('#doubles-format')?.checked)?'Showdown Sharing is Caring currently supports singles only.':(qolCalcAdvanced.has(input.value)&&calcOmGenNumber()!==9)?'This OM implementation uses the Gen 9 simulator.':qolCalcEngine?.conflict(calcOmOrdered(),input.value));
+            input.disabled=!!why;
+            const label=document.querySelector(`label[for="${input.id}"]`);
+            if(label){label.title=why || input.title;label.classList.toggle('qol-om-disabled',!!why);}
+        }
+    }
+    function qolCalcFitButtons(){
+        const native=document.querySelector('label[for="ts"]');if(!native)return;
+        const fitKey=[window.innerWidth,native.className,calcOmOrdered().join(',')].join('|');
+        if(qolCalcFitButtons.key===fitKey)return;
+        qolCalcFitButtons.key=fitKey;
+        const style=getComputedStyle(native),base=parseFloat(style.fontSize),width=parseFloat(style.width);
+        const nativeLabel=document.querySelector('#p1 .top label'),nativeSelect=document.querySelector('#p1 .ability');
+        if(nativeLabel)document.documentElement.style.setProperty('--qol-label-width',getComputedStyle(nativeLabel).width);
+        if(nativeSelect)document.documentElement.style.setProperty('--qol-select-width',getComputedStyle(nativeSelect).width);
+        const canvas=document.createElement('canvas'),context=canvas.getContext('2d');
+        for(const row of document.querySelectorAll('.qol-calc-om-row'))for(const label of row.querySelectorAll('label.btn')){
+            label.style.width=width+'px';label.style.fontSize=base+'px';label.style.height=style.height;label.style.lineHeight=style.height;
+            context.font=getComputedStyle(label).fontWeight+' '+base+'px '+style.fontFamily;
+            const measured=context.measureText(label.textContent).width;
+            if(measured>width)label.style.fontSize=(base*width/measured-.1)+'px';
+        }
+    }
+    function qolCalcCrossControls(side,form){
+        const select=document.querySelector('#qol-om-cross-'+side);if(!select||!qolCalcEngine)return;
+        const base=calcOmFormSpeciesName(form),active=calcOmHas('crossevolution');
+        if(form.data('qolCrossOriginalSpecies')!==base){form.removeData('qolCrossOriginalAbility');form.data('qolCrossOriginalSpecies',base);}
+        if(select.dataset.qolBase!==base){select.dataset.qolBase=base;for(const option of select.options){if(!option.value)continue;try{qolCalcEngine.crossEvolution(base,option.value);option.disabled=false;}catch(e){option.disabled=true;}}}
+        if(select.selectedOptions[0]?.disabled){select.value='';form.removeData('qolOmFormKey');syncCalcOmForm(form,{force:true});}
+        const ability=form.find('.ability');
+        if(active&&select.value){const cross=qolCalcEngine.crossEvolution(base,select.value);
+            if(form.data('qolCrossOriginalAbility')===undefined)form.data('qolCrossOriginalAbility',ability.val());
+            if(!cross.abilities.includes(ability.val())){calcOmSetAbility(form,cross.abilities[0]);ability.trigger('change');}
+        }else if(form.data('qolCrossOriginalAbility')!==undefined){calcOmSetAbility(form,form.data('qolCrossOriginalAbility'));form.removeData('qolCrossOriginalAbility');ability.trigger('change');}
+    }
+    function qolCalcDecorate() {
+        qolCalcCompatibility();
+        const typed=calcOmHas('passiveaggressive')||calcOmHas('teraoverride');
+        const pa=calcOmHas('passiveaggressive'),tera=calcOmHas('teraoverride');
+        for(const element of document.querySelectorAll('.qol-effect-type')){
+            const key=element.querySelector('select').dataset.qolEffectType;
+            let relevant=false;
+            if(key==='weather'){const weather=document.querySelector('input[name="weather"]:checked')?.value;relevant=!!weather&&(tera||(pa&&weather==='Sand'));}
+            else if(key==='terrain')relevant=tera&&!!document.querySelector('input[name="terrain"]:checked');
+            else if(key.endsWith('-status')){const status=document.querySelector('#'+key.split('-')[0]+' .status')?.value;relevant=pa&&['Burned','Poisoned','Badly Poisoned'].includes(status);}
+            else {const control=document.querySelector(element.dataset.control);relevant=(pa||tera)&&!!control&&(control.type==='radio'?Number(document.querySelector(`input[name="${control.name}"]:checked`)?.value)>0:control.checked);}
+            if(key.includes('-')&&!key.endsWith('-status')){
+                const [side,effect]=key.split('-');
+                if(!pa&&tera&&!['stealthrock','saltcure'].includes(effect))relevant=false;
+                if(effect==='nightmare'&&document.querySelector('#'+side+' .status')?.value!=='Asleep')relevant=false;
+            }
+            element.hidden=!relevant;
+        }
+        qolCalcFitButtons();
+        for(const side of ['p1','p2']){
+            const form=window.$('#'+side);
+            qolCalcCrossControls(side,form);
+            const summary=document.querySelector('#qol-combined-'+side);
+            if(summary){summary.hidden=!calcOmHas('noholdsbarred');const stats=window.createPokemon(form).rawStats;const stat=n=>{const boost=Number(form.find('.'+({atk:'at',def:'df',spa:'sa',spd:'sd'}[n])+' .boost').val())||0;return Math.floor(stats[n]*(boost>=0?(2+boost)/2:2/(2-boost)));};summary.textContent=`Offense: ${stat('atk')+stat('spa')}\nResilience: ${stat('def')+stat('spd')}`;}
+            const shared=document.querySelector('#qol-items-'+side);if(shared)shared.hidden=!calcOmHas('sharingiscaring');
+            const revTypes=[...new Set([form.find('.type1').val(),form.find('.type2').val()].filter(type=>type&&type!=='???'))];
+            const bonus=form.find('.teraType').val();if(calcOmHas('bonustype')&&bonus&&!revTypes.includes(bonus))revTypes.push(bonus);
+            for(let index=1;index<=4;index++){
+                const row=form.find('.move'+index),type=row.find('.move-type'),name=row.find('select.move-selector').val(),raw=qolCalcEngine?.dex.moves.get(name);
+                if(calcOmHas('thecardgame')){
+                    if(type.data('qolTcgMove')!==name){type.data('qolTcgOriginal',type.val());type.data('qolTcgMove',name);}
+                    type.val(cardGameType(type.val()));
+                }else if(type.data('qolTcgMove')){if(type.data('qolTcgMove')===name)type.val(type.data('qolTcgOriginal'));type.removeData('qolTcgMove');type.removeData('qolTcgOriginal');}
+                const category=row.find('.move-cat');
+                if(calcOmHas('typesplit')&&raw?.category!=='Status'){
+                    if(category.data('qolSplitMove')!==name){category.data('qolSplitOriginal',category.val());category.data('qolSplitMove',name);}
+                    category.val(['Dark','Dragon','Electric','Fairy','Fire','Grass','Ice','Psychic','Water'].includes(type.val())?'Special':'Physical');
+                }else if(category.data('qolSplitMove')){if(category.data('qolSplitMove')===name)category.val(category.data('qolSplitOriginal'));category.removeData('qolSplitMove');category.removeData('qolSplitOriginal');}
+                if(calcOmHas('revelationmons')&&revTypes[index-1]&&raw?.exists&&!REVELATION_UNCHANGED_MOVES.has(raw.id)){
+                    if(type.data('qolRevMove')!==name){type.data('qolRevOriginal',type.val());type.data('qolRevMove',name);}
+                    type.val(revTypes[index-1]);
+                }else if(type.data('qolRevMove')){if(type.data('qolRevMove')===name)type.val(type.data('qolRevOriginal'));type.removeData('qolRevMove');type.removeData('qolRevOriginal');}
+            }
+            const item=form.find('.item');
+            if(calcOmHas('fortemons') && qolCalcEngine && !item.find('option[data-qol-forte]').length){
+                const fragment=document.createDocumentFragment();
+                for(const move of Object.values(qolCalcEngine.dex.moves.all()).filter(m=>m.exists&&m.category!=='Status')){
+                    const option=document.createElement('option');option.value=move.name;option.textContent=move.name+' (Forte)';option.dataset.qolForte='true';fragment.append(option);
+                }
+                item.append(fragment);item.trigger('change.select2');
+            } else if(!calcOmHas('fortemons')){
+                const selected=item.find('option:selected')[0];if(selected?.dataset.qolForte)item.val('');
+                item.find('option[data-qol-forte]').remove();
+            }
+        }
+    }
+    function qolCalcKO(result, details) {
+        const hp=result.defender.curHP()-details.hazards, rolls=details.rolls;
+        if(rolls.every(x=>!x))return {chance:0,n:0,text:'does not deal damage'};
+        let alive=new Map([[hp,1]]), knocked=0;
+        for(let turn=1;turn<=9;turn++){
+            const next=new Map();
+            for(const [remaining,probability] of alive)for(const damage of rolls){
+                let after=remaining-damage;const weight=probability/rolls.length;
+                if(after<=0){knocked+=weight;continue;}
+                after=Math.min(result.defender.maxHP(),after+details.residualAt(after,turn));
+                if(after<=0){knocked+=weight;continue;}
+                next.set(after,(next.get(after)||0)+weight);
+            }
+            if(knocked>0.0000001){const chance=Math.min(1,knocked);return {chance,n:turn,text:(chance>0.999999?'guaranteed':`${Math.round(chance*1000)/10 || '<0.1'}% chance to`)+` ${turn===1?'OHKO':turn+'HKO'}`+(details.hazards||details.residual?' after hazards / end-of-turn effects':'')};}
+            alive=next;
+        }
+        return {chance:0,n:0,text:'not a 9HKO'};
+    }
+    function qolCalcWrap(ns) {
+        const describer=createQolCalcDescriber({getDex:()=>qolCalcEngine?.dex,simulate:(...args)=>qolCalcEngine.calculate(...args)});
+        const original=ns.calculate;if(original.__qolSimulator)return;
+        const wrapped=function(gen,attacker,defender,move,field,...rest){
+            const active=calcOmOrdered().some(x=>qolCalcAdvanced.has(x))||(['sharedpower','pokebilities'].some(mode=>calcOmHas(mode))&&calcOmGenNumber()===9);
+            const result=original.call(this,gen,attacker,defender,move,field,...rest);
+
+            if(calcOmAbilityMode())calcOmSupport.calls++;
+            if(active&&!qolCalcEngine){result.damage=0;result.fullDesc=result.desc=()=>qolCalcLoadError?'OM calculation unavailable: '+qolCalcLoadError:'Loading Showdown OM mechanics…';return result;}
+            const snapshot=p=>({name:p.name,weightkg:p.weightkg,qolFormTrace:p.__qolFormTrace||[],types:p.types,ability:p.__qolOmReal || p.ability,item:p.item,level:p.level,gender:p.gender,nature:p.nature,evs:p.evs,ivs:p.ivs,boosts:p.boosts,rawStats:p.rawStats,originalCurHP:p.originalCurHP,status:p.status,toxicCounter:p.toxicCounter,teraType:p.teraType,qolTeraType:p.__qolTeraType,qolSide:p.__qolSide,moves:p.moves,abilityOn:p.abilityOn,alliesFainted:p.alliesFainted,boostedStat:p.boostedStat,qolSharedItems:p.__qolItems || [],qolSharedAbilities:p.__qolOmShared || [],qolCross:p.__qolCross || ''});
+            const a=snapshot(attacker),d=snapshot(defender),types=qolCalcTypeInputs();
+            const activeMods=[...(window.shouldUseMnM?['mnm']:[]),...(window.shouldUseTS?['tiershift']:[]),...(window.shouldUseScale?['scalemons']:[]),...calcOmOrdered()];
+            const context={gen:typeof gen==='number'?gen:gen.num,modes:calcOmOrdered(),activeMods,a,d,move,field,types};
+            if(!active)return describer.decorate(result,null,context);
+            const key=JSON.stringify([gen.num,calcOmOrdered(),a,d,move,field,types]);
+            let details=qolCalcCache.get(key);
+            if(!details){try{details=qolCalcEngine.calculate(a,d,move,field,{gen:typeof gen==='number'?gen:gen.num,modes:calcOmOrdered(),types});}catch(error){
+                console.error(LOG,'OM calculation failed',error);result.damage=0;result.fullDesc=result.desc=()=>`OM calculation unavailable: ${error.message}`;return result;
+            }if(qolCalcCache.size>=64)qolCalcCache.delete(qolCalcCache.keys().next().value);qolCalcCache.set(key,details);}
+            result.damage=details.rolls.some(value=>value>0)?details.rolls:0;
+            result.move.type=details.move.type;result.move.category=details.move.category;
+            for(const key of ['drain','recoil','flags','priority','ignoreDefensive','overrideOffensiveStat','overrideDefensiveStat','overrideOffensivePokemon','overrideDefensivePokemon'])result.move[key]=details.move[key];
+            if(calcOmHas('fortemons')&&qolCalcEngine.dex.moves.get(a.item).exists)result.rawDesc.attackerItem=a.item;
+            if(calcOmHas('revelationmons')&&details.move.type!==qolCalcEngine.dex.moves.get(move.name).type)result.rawDesc.moveType=details.move.type;
+            if(details.move.category!=='Status'){
+                const stat=details.offenseStat,label={atk:'Atk',def:'Def',spa:'SpA',spd:'SpD',spe:'Spe'}[stat];
+                const nature=qolCalcEngine.dex.natures.get(attacker.nature);
+                result.rawDesc.attackEVs=`${attacker.evs[stat] || 0}${nature?.plus!==nature?.minus&&nature?.plus===stat?'+':nature?.plus!==nature?.minus&&nature?.minus===stat?'-':''} ${label}`;
+                result.rawDesc.attackBoost=details.attacker.boosts[stat] || 0;
+                const defensive=details.move.overrideDefensiveStat||(details.move.defensiveCategory==='Physical'?'def':details.move.category==='Physical'?'def':'spd');
+                const dn=qolCalcEngine.dex.natures.get(defender.nature);
+                result.rawDesc.defenseEVs=`${defender.evs[defensive]||0}${dn?.plus!==dn?.minus&&dn?.plus===defensive?'+':dn?.plus!==dn?.minus&&dn?.minus===defensive?'-':''} ${{def:'Def',spd:'SpD'}[defensive]||defensive}`;
+                result.rawDesc.defenseBoost=details.defender.boosts[defensive]||0;
+            }
+            let koChance;
+            result.kochance=()=>koChance || (koChance=qolCalcKO(result,details));
+
+            result.recoil=()=>({recoil:[details.recoil[0],details.recoil[15]],text:details.recoil[15]?` (${details.recoil[0]}-${details.recoil[15]} HP recoil)`:''});
+            return describer.decorate(result,details,context);
+        };
+        wrapped.__qolSimulator=true;
+        try{ns.calculate=wrapped;}catch(e){}
+        if(ns.calculate!==wrapped){try{Object.defineProperty(ns,'calculate',{value:wrapped,configurable:true,writable:true});}catch(e){window.calc=new Proxy(ns,{get:(target,key)=>key==='calculate'?wrapped:target[key]});}}
+    }
+    function qolCalcCopyFormatList(){
+        const checkbox=document.getElementById('qol-calc-format-list');if(checkbox)return checkbox.checked;
+        try{return localStorage.getItem('qol-calc-format-list')!=='false';}catch{return true;}
+    }
+    function installQolCalcExtensions() {
+        window.__qolCalcDiagnostics=()=>({ready:!!qolCalcEngine,error:qolCalcLoadError,modes:calcOmOrdered()});
+        loadQolCalcEngine();
+        let attempts=0;
+        const timer=setInterval(()=>{
+            if(!document.querySelector('.qol-calc-om-controls')||!window.calc?.calculate){if(++attempts>120)clearInterval(timer);return;}
+            clearInterval(timer);
+            const style=document.createElement('style');style.textContent=`
+@media(max-width:800px){.credits{padding-top:4px;padding-bottom:8px;}}
+/* Hidden instruction spans must not widen the document on mobile. */
+span.visually-hidden{left:0;width:1px}
+.qol-stats-layout{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.qol-stats-layout table{flex:0 0 auto}.qol-stats-layout .qol-combined{flex:1 1 90px;width:90px;white-space:pre-line}
+.qol-calc-om-controls{display:block;max-width:100%;clear:both;text-align:center}.qol-calc-om-row{display:block!important;white-space:nowrap;text-align:center;margin:5px auto 0!important}.qol-calc-om-row label.btn{white-space:nowrap;vertical-align:middle;line-height:normal;box-sizing:content-box}.qol-om-disabled{opacity:.35;cursor:not-allowed!important}
+.field-info table.field td{vertical-align:top}.qol-effect-type{display:block;width:auto!important;min-width:0!important;max-width:100%;margin:3px 0;text-align:inherit;clear:both}.qol-effect-type.qol-inline-type{display:inline-block;clear:none;margin:0 0 0 4px;vertical-align:middle}.qol-effect-type select{width:6.2em!important;max-width:6.2em!important;height:auto!important;font-size:11px!important;box-sizing:border-box}
+.qol-effect-type[hidden],.qol-combined[hidden],.qol-shared-items[hidden],.qol-calc-om-fields [hidden]{display:none!important}.qol-combined{display:block;max-width:100%;font-size:12px;padding:4px 0}
+.qol-shared-items{display:block!important;clear:both;width:100%!important;max-width:100%;margin:4px 0;box-sizing:border-box}.qol-shared-items>label,.qol-calc-om-fields .info-group>label{display:inline-block;float:none;width:var(--qol-label-width,5em)!important;max-width:var(--qol-label-width,5em);vertical-align:middle}.qol-shared-items>select,.qol-calc-om-fields select{width:var(--qol-select-width,154px)!important;max-width:calc(100% - var(--qol-label-width,5em) - 5px)!important;min-width:100px!important;box-sizing:border-box;font-size:11px;height:auto}.qol-shared-items .qol-om-chips{width:auto!important;max-width:calc(100% - var(--qol-label-width,5em) - 4px);display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 0 calc(var(--qol-label-width,5em) + 4px)}.qol-om-chips .btn{width:auto;margin:0;white-space:nowrap;font-size:11px}
+.qol-calc-om-fields{max-width:100%;box-sizing:border-box}.qol-calc-om-fields .info-group{display:block;width:100%;margin:2px 0;text-align:left}.qol-calc-om-fields .qol-om-slot-label select{min-width:0!important;width:70px!important}.qol-om-shared-group{max-width:100%;box-sizing:border-box}
+@media(max-width:1100px){html,body{min-width:0!important}.panel{float:none;display:block;width:100%;box-sizing:border-box}.poke-info,.field-info,.poke-import{width:100%;max-width:100%;min-width:0;box-sizing:border-box;margin:8px 0}.move-result-group{min-width:0!important;flex-wrap:wrap}.move-result-subgroup{width:100%;max-width:100%}.main-result-group{overflow-wrap:anywhere}.poke-info input,.poke-info select{max-width:100%}.poke-import input,.poke-import textarea{width:100%;max-width:100%;box-sizing:border-box}}
+`;document.head.append(style);
+            function typeControl(anchor,key,label,control=''){
+                if(!anchor)return;const wrap=document.createElement('span');wrap.className='qol-effect-type'+(key.endsWith('-status')?' qol-inline-type':'');wrap.dataset.control=control;wrap.style.textAlign=anchor.classList.contains('right')?'right':anchor.classList.contains('left')?'left':'center';
+                const select=document.createElement('select');select.dataset.qolEffectType=key;select.setAttribute('aria-label',label+' source type');select.title=label+' source type';select.append(new Option('Auto',''));for(const type of qolCalcTypes)select.append(new Option(type,type));wrap.append(select);anchor.after(wrap);
+            }
+            for(const side of ['p1','p2']){
+                const form=document.querySelector('#'+side),suffix=side==='p1'?'L':'R';if(!form)continue;
+                const stats=form.querySelector('table');const summary=document.createElement('output');summary.id='qol-combined-'+side;summary.className='qol-combined';summary.title='Sums of calculated stats and stages. Category-specific modifiers apply during damage calculation.';if(stats){const layout=document.createElement('div');layout.className='qol-stats-layout';stats.before(layout);layout.append(stats,summary);}
+                typeControl(form.querySelector('.status'),side+'-status','Status');
+
+                const items=document.createElement('div');items.id='qol-items-'+side;items.className='qol-shared-items';const caption=document.createElement('label');caption.textContent='Shared';caption.title='Shared team items';caption.htmlFor='qol-item-choice-'+side;items.append(caption,document.createTextNode(' '));const input=document.createElement('select');input.id='qol-item-choice-'+side;input.append(new Option('(add item)',''),new Option('Everything','Everything'),new Option('Clear All','Clear All'));input.setAttribute('aria-label',side+' shared items');items.append(input);
+                const chips=document.createElement('span');chips.className='qol-om-chips';items.append(chips);items.dataset.items='[]';
+                const renderItems=()=>{chips.replaceChildren();for(const name of JSON.parse(items.dataset.items)){const button=document.createElement('button');button.type='button';button.className='btn';button.textContent=name+' ×';button.title='Remove '+name;button.addEventListener('click',()=>{items.dataset.items=JSON.stringify(JSON.parse(items.dataset.items).filter(x=>x!==name));renderItems();qolCalcRefresh();});chips.append(button);}};
+                input.addEventListener('change',()=>{if(input.value==='Clear All'){items.dataset.items='[]';input.value='';renderItems();qolCalcRefresh();return;}const typed=input.value==='Everything'?qolCalcEverything('items'):input.value.split(',').map(x=>x.trim()).filter(Boolean);if(!qolCalcEngine || typed.some(x=>!qolCalcEngine.dex.items.get(x).exists)){input.setCustomValidity('Choose valid item names.');return;}input.setCustomValidity('');items.dataset.items=JSON.stringify([...new Set([...JSON.parse(items.dataset.items),...typed.map(x=>qolCalcEngine.dex.items.get(x).name)])]);input.value='';renderItems();});
+                form.querySelector('.item')?.closest('.info-group')?.after(items);
+                for(const [selector,key] of [['sr','stealthrock'],['spikes','spikes'],['leechSeed','leechseed'],['saltCure','saltcure'],['nightmare','nightmare'],['steelsurge','gmaxsteelsurge'],['vinelash','gmaxvinelash'],['wildfire','gmaxwildfire'],['cannonade','gmaxcannonade'],['volcalith','gmaxvolcalith']]){
+                    const native=document.querySelector('#'+selector+suffix+(selector==='spikes'?'0':''));typeControl(native?.parentElement,side+'-'+key,({stealthrock:'Rocks',spikes:'Spikes',leechseed:'Seed',saltcure:'Salt Cure',nightmare:'Nightmare'})[key] || key,native?'#'+native.id:'');
+                }
+            }
+            typeControl(document.querySelector('[aria-labelledby="selectWeatherInstruction"]'),'weather','Weather');
+            typeControl(document.querySelector('[aria-labelledby="selectTerrainInstruction"]'),'terrain','Terrain');
+
+            const create=window.createPokemon;window.createPokemon=function(info,...args){
+                const p=create.call(this,info,...args);if(typeof info==='string')return p;
+                const form=window.$(info),side=form.attr('id');p.__qolSide=side;
+                p.__qolTeraType=form.find('.tera-type').val()||form.find('.teraType').val()||form.find('.tera-type-selector').val();p.__qolItems=qolCalcSharedItems(side);p.__qolFormTrace=form.data('qolOmFormTrace')||[];
+                p.__qolCross=calcOmHas('crossevolution')?document.querySelector('#qol-om-cross-'+side)?.value:'';
+                if(qolCalcEngine){
+                    const dimensions=modifiedDimensions(window.shouldUseMnM?[MOD.MIX_AND_MEGA]:[],qolCalcEngine.dex,{species:p.name,item:p.item});
+                    if(p.__qolCross){try{
+                        const cross=qolCalcEngine.crossEvolution(p.name,p.__qolCross);
+                        dimensions.weightkg=Math.max(.1,dimensions.weightkg+cross.weightkg-qolCalcEngine.dex.species.get(p.name).weightkg);dimensions.weighthg=Math.round(dimensions.weightkg*10);dimensions.weightkg=dimensions.weighthg/10;
+                        p.species={...p.species,nfe:false,evos:[]};
+                    }catch(e){p.__qolCross='';}}
+                    p.species={...p.species,...dimensions};p.weightkg=dimensions.weightkg;
+                }
+                return p;
+            };
+
+            const status=document.querySelector('.qol-calc-om-status');
+            const after=[];for(let e=status?.nextElementSibling;e;e=e.nextElementSibling){if(e.tagName==='HR')after.push(e);else if(e.querySelector('input[name="weather"]'))break;}
+            for(const extra of after.slice(1))extra.remove();
+            qolCalcWrap(window.calc);
+            qolCalcPreserveResultSelection();
+            let queued=false;
+            const update=()=>{if(queued)return;queued=true;window.setTimeout(()=>{queued=false;qolCalcDecorate();qolCalcRefresh();},0);};
+            // Result radios emit change after each calculation. Observe editable inputs
+            // only, or our recalculation schedules itself forever through those radios.
+            window.$(document).on('change.qolCalcLayout','#p1 input,#p1 select,#p2 input,#p2 select,.field-info input,.field-info select,.gen',update);
+            window.addEventListener('resize',qolCalcFitButtons);
+            document.addEventListener('change',event=>{if(event.target.matches('#doubles-format,#singles-format')){if(document.querySelector('#doubles-format')?.checked){calcOmModes.delete('sharingiscaring');const shared=document.querySelector('#qol-om-sharingiscaring');if(shared)shared.checked=false;}update();}if(event.target.matches('.gen')){for(const mode of [...calcOmModes])if(qolCalcAdvanced.has(mode))calcOmModes.delete(mode);for(const input of document.querySelectorAll('.qol-calc-om'))input.checked=calcOmModes.has(input.value);update();}if(event.target.closest('.qol-shared-items,.qol-effect-type,.qol-calc-om-controls')||event.target.closest('#p1,#p2'))window.setTimeout(update,0);});
+            const formatList=document.createElement('label');
+            formatList.className='qol-format-list';
+            formatList.style.cssText='display:block;text-align:right;clear:both;margin:4px 0 8px;max-width:calc(100vw - 40px);box-sizing:border-box';
+            const formatCheckbox=document.createElement('input');formatCheckbox.type='checkbox';formatCheckbox.id='qol-calc-format-list';formatCheckbox.checked=qolCalcCopyFormatList();
+            formatCheckbox.addEventListener('change',()=>{try{localStorage.setItem('qol-calc-format-list',String(formatCheckbox.checked));}catch{}});
+            formatList.append(formatCheckbox,document.createTextNode(' Show format'));
+            const results=document.querySelector('.move-result-group');
+            if(results)results.before(formatList);
+            else document.querySelector('#mainResult')?.before(formatList);
+            // Keep the on-page result uncluttered; add active mods only to exports.
+            document.addEventListener('click',event=>{
+                if(!event.target.closest('#mainResult'))return;
+                const id=document.querySelector('.result-move:checked')?.id;
+                if(!id)return;
+                const result=window.damageResults?.[id.includes('L')?0:1]?.[Number(id.at(-1))-1];
+                if(!result?.qolCopyDesc)return;
+                event.preventDefault();event.stopImmediatePropagation();
+                navigator.clipboard.writeText(result.qolCopyDesc()).then(()=>{
+                    const tip=document.getElementById('tooltipText');if(tip){tip.style.visibility='visible';setTimeout(()=>tip.style.visibility='hidden',1500);}
+                }).catch(()=>{});
+            },true);
+            const engineReady=()=>{
+                for(const select of document.querySelectorAll('.qol-shared-items select'))for(const item of [...qolCalcEngine.dex.items.all()].sort((a,b)=>a.name.localeCompare(b.name)))select.append(new Option(item.name,item.name));
+                const species=qolCalcEngine.dex.species.all().filter(sp=>sp.exists&&sp.gen<=9&&sp.isNonstandard!=='Future').sort((a,b)=>a.name.localeCompare(b.name));
+                for(const select of document.querySelectorAll('.qol-calc-om-source')){const value=select.value;select.replaceChildren(new Option('(none)',''));for(const sp of species)if(!sp.battleOnly||select.id.startsWith('qol-om-god-'))select.append(new Option(sp.name,sp.name));select.value=value;delete select.dataset.qolBase;}
+
+                // Refresh species lookups and restore freshly supported Re-Evolution forms.
+                for(const side of ['#p1','#p2']){const f=window.$(side);f.removeData('qolOmFormKey');syncCalcOmForm(f,{force:true});}
+                update();
+            };
+            document.addEventListener('qol-calc-engine-ready',engineReady);
+            if(qolCalcEngine)engineReady();else update();
+        },250);
+    }
+
+/* QOL_CALC_EXTENSIONS_END */
     // Editor consequences of challenge rules. Keep the full rule string for
     // validation; only simplify controls when the permitted choice is certain.
     function categoryBanned(bans,kind,id){
@@ -14870,9 +16581,21 @@ function installCalcLoadGuards(){
         return changed;
     }
     const FORME_REQUIRED_ABILITIES={"castformsunny":"Forecast","castformrainy":"Forecast","castformsnowy":"Forecast","cherrimsunshine":"Flower Gift","darmanitanzen":"Zen Mode","darmanitangalarzen":"Zen Mode","greninjaash":"Battle Bond","aegislashblade":"Stance Change","zygardecomplete":"Power Construct","wishiwashischool":"Schooling","miniormeteor":"Shields Down","mimikyubusted":"Disguise","mimikyubustedtotem":"Disguise","cramorantgulping":"Gulp Missile","cramorantgorging":"Gulp Missile","eiscuenoice":"Ice Face","morpekohangry":"Hunger Switch","palafinhero":"Zero to Hero","terapagosterastal":"Tera Shift","terapagosstellar":"Tera Shift"};
-    function challengeTechnicalReason(sp,format,bans,dex,profile=editorRuleProfile(format,bans)){
-        if(!sp?.exists)return null;
+    function challengeTechnicalReason(sp,format,bans,dex,profile=editorRuleProfile(format,bans),tierForSpecies,visited=new Set()){
+        if(!sp?.exists||visited.has(sp.id))return null;
+        const path=new Set(visited);path.add(sp.id);
         if(profile.clauses.has('obtainableformes')){
+            // A battle-only forme needs at least one legal starting forme.
+            // Array entries are alternatives (Ultra Necrozma), not joint
+            // requirements. Cosmetic changesFrom data alone is not a gate.
+            const sources=sp.battleOnly||((sp.isMega||sp.isPrimal)?sp.changesFrom||sp.baseSpecies:null);
+            const starting=Array.isArray(sources)?sources:sources?[sources]:[];
+            if(starting.length&&starting.every(name=>{
+                const source=dex.species.get(name);
+                if(!source?.exists||source.id===sp.id)return false;
+                const tier=tierForSpecies?.(source)??(isNationalDexFormat(format)?toID(source.natDexTier||source.tier):undefined);
+                return isBannedByList(bans,source,false,tier)||!!challengeTechnicalReason(source,format,bans,dex,profile,tierForSpecies,path);
+            }))return 'No legal starting forme: '+starting.join(' / ');
             if(sp.id==='terapagosstellar'&&profile.noTera)return 'Terastal Clause prevents the Stellar transformation';
             const ability=sp.requiredAbility||FORME_REQUIRED_ABILITIES[sp.id];
             if(ability&&categoryBanned(bans,'abilities',toID(ability)))return 'Required transformation ability: '+ability;
@@ -14880,13 +16603,13 @@ function installCalcLoadGuards(){
             if(required.length&&required.every(item=>categoryBanned(bans,'items',toID(item))))return 'Required item: '+required.join(' or ');
             if(sp.requiredMove&&categoryBanned(bans,'moves',toID(sp.requiredMove)))return 'Required move: '+sp.requiredMove;
         }
-        if(isPokebilitiesFormat(format)){
+        if(isPokebilitiesFormat(format)&&!sp.battleOnly&&!sp.isMega&&!sp.isPrimal){
             const ability=nativeBannedAbility(bans,sp);if(ability)return 'Native ability: '+ability;
             const combo=nativeBannedCombo(bans,sp);if(combo)return 'Native ability combination: '+combo;
         }
         // With ordinary obtainable abilities, a species needs at least one
         // legal native slot. AAA-style formats deliberately remove that rule.
-        if(profile.clauses.has('obtainableabilities')){
+        if(profile.clauses.has('obtainableabilities')&&!sp.battleOnly&&!sp.isMega&&!sp.isPrimal){
             const abilities=Object.entries(sp.abilities||{}).filter(([slot])=>slot!=='S').map(([,name])=>name);
             if(abilities.length&&abilities.every(name=>categoryBanned(bans,'abilities',toID(name))))return 'No permitted native ability';
         }
@@ -15104,6 +16827,7 @@ function installCalcLoadGuards(){
             patchBattleStatGuesserGetStat(),
             patchBattleStatGuesserGuess(),
             patchTooltipSpeedRange(),
+            patchSearchPassCache(),
         ];
 
         // Kick off any needed banlist fetches for the current format.
@@ -15184,18 +16908,21 @@ function installCalcLoadGuards(){
             if (!sp?.exists) return {error: `Unknown species "${name}"`};
 
             const search = room?.search?.engine?.typedSearch;
-            const natdex = fmtHas(format, 'natdex', 'nationaldex');
+            const natdex = isNationalDexFormat(format);
             const tier = natdex ? (search && natdexTierMap(search)?.get(sp.id)) || '(unknown)' :
             formatSpeciesTier(search, sp);
             const bans = getMergedBans(room);
             const baseId = toID(sp.baseSpecies || sp.name);
+            const profile=editorRuleProfile(format,bans||emptyBanSections());
+            const availability=search?pokemonFormeAvailability(search,sp,format,profile,natdex?natdexTierMap(search):null):null;
             return {
                 format, baseListId: id, baseListLoaded: !!entry?.loaded, tier,
+                availability:availability||'available',illegal:availability==='illegal',
                 tierBanned: !!bans && bans.tiers.has(tier),
                 speciesBanned: !!bans && (bans.species.has(sp.id) || bans.baseSpecies.has(baseId)),
                 unbanned: !!bans && (bans.unbanned.has(sp.id) || bans.unbannedBase.has(baseId)),
                 restricted: !!bans && (bans.restricted.has(sp.id) || bans.restrictedBase.has(baseId)),
-                banned: !!bans && isBannedByList(bans, sp, false, natdex ? (tier === '(unknown)' ? '' : tier) : undefined),
+                banned: !!bans && !availability && (isBannedByList(bans,sp,false,natdex?(tier==='(unknown)'?'':tier):undefined)||!!(search&&challengeTechnicalReason(sp,format,bans,search.dex,profile,mon=>natdex?natdexTierMap(search)?.get(mon.id):formatSpeciesTier(search,mon)))),
                 bannedTiers: bans ? [...bans.tiers] : [],
             };
         },
@@ -15281,6 +17008,7 @@ function installCalcLoadGuards(){
     if (IS_DAMAGE_CALC) {
         if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',installCalcLoadGuards,{once:true});else installCalcLoadGuards();
         installCalcOm();
+        installQolCalcExtensions();
         return;
     }
 
