@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "hostApi": 1,
+  "commit": "20923d4372e949f82e4ab10fd94eb45238ecf42d",
+  "bridgeSha256": "342c845effb32b2a34bd51ba93c0a7cae9737ab33c08e555763d7d585eb73383",
+  "inputSha256": "b1b50058066a737a80c6f7544b35697c8b3b7565dfa4cd43dd3af09186581ff8",
+  "sourceSha256": "16b461931b074f0c86dd8772d0a78ddf6b9fd30f36f2a4c9e234691ea41b6402",
+  "gzipSha256": "61143fd1045c4f6709dbf0a581bf98fbf78028e5d38511403f2974310ce8bc01",
+  "gzipBytes": 5100715,
+  "url": "https://raw.githubusercontent.com/Jake18236/Showdown-Teambuilder-Mod/71e92ecc1a97a494143605ca125a9ba0b838b69a/simulator/engine.gz"
+}
