@@ -1,0 +1,32 @@
+22.15.25 — current bundled engine and user-controlled downloaded builds
+
+Bundled official Showdown source: 20923d4372e949f82e4ab10fd94eb45238ecf42d.
+Current Champions Porygon-Z validates without an unban. Illegal predecessors,
+dexited/boss species and excess SPs remain rejected. Special Order’s explicit
+unban and native boost are covered. Existing focused calculator, stats, weather,
+charge move and sandbox edit regressions pass with the refreshed engine.
+
+Update simulator appears below Sandbox and in the calculator footer. No startup
+or timer update requests occur. A button click fetches a manifest from the
+repository’s separate simulator-channel branch. Assets use immutable exact
+GitHub commit URLs. Origin/path, schema, host API and sandbox bridge hash are
+checked. The compressed asset size/SHA-256 is verified, then a separate worker
+must boot and resolve a format before the selection is saved. IndexedDB stores
+binary data, because Cache Storage did not persist reliably on this page in
+WebKit testing. Old downloads are pruned after a successful selection. Reloads
+use the saved build without checking upstream. Errors retain the existing build.
+Reset restores the embedded fallback. Existing workers are not terminated by an
+update; only unused workers and subsequent calculation caches are refreshed.
+Selection is per browser/site origin. This does not replace Showdown’s own
+client data or online server validator, or rewrite explicit challenge codes.
+
+Build tooling pins exact official source, compiles and embeds it reproducibly,
+and records hashes. The dedicated workflow builds/test-publishes engine assets,
+not userscript releases. It writes only the engine artifact and manifest back
+to the channel; the default-branch installed script is not changed. A manifest
+pins the commit containing its engine bytes to avoid update/download races.
+
+Real browser updater checks: no background checks, corrupt-asset rejection,
+worker startup/probe, active-worker survival, saved-build persistence on reload,
+up-to-date no-download path, incompatible host rejection, offline retention and
+bundled reset. See verification/simulator-update-*.png and test logs.

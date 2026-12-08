@@ -1,0 +1,38 @@
+{
+  "name": "showdown-qol-regression",
+  "private": true,
+  "scripts": {
+    "test": "node tests/new-oms.cjs --quick",
+    "test:browser": "node tests/custom-game-browser.cjs",
+    "build:addon": "node tests/build-addon.cjs",
+    "test:filters": "node tests/filters-browser.cjs",
+    "test:interactions": "node tests/calc-interactions-browser.cjs",
+    "test:new-oms": "node tests/new-oms-browser.cjs && node tests/commands-browser.cjs",
+    "test:ruin": "node tests/ruin-browser.cjs",
+    "test:shared-maw": "node tests/shared-maw-browser.cjs",
+    "test:everything": "node tests/everything-browser.cjs",
+    "test:custom-game": "node tests/custom-game-browser.cjs",
+    "test:full": "node tests/regression.cjs && node tests/ui-dom.cjs && node tests/queue.cjs && node tests/teambuilder-calc.cjs && node tests/calc-mechanics.cjs && node tests/search-performance.cjs && node tests/new-oms.cjs",
+    "test:browser:full": "node tests/calc-idle-browser.cjs && node tests/calc-fixes-browser.cjs && node tests/calc-browser.cjs && node tests/calc-interactions-browser.cjs && node tests/new-oms-browser.cjs && node tests/commands-browser.cjs && node tests/ruin-browser.cjs && node tests/everything-browser.cjs && node tests/custom-game-browser.cjs",
+    "test:parity": "node tests/native-parity.cjs && node tests/defense-parity.cjs",
+    "test:activation": "node tests/activation-browser.cjs",
+    "test:stealteam": "node tests/stealteam-browser.cjs",
+    "test:temporary-formes": "node tests/battle-formes-browser.cjs",
+    "test:weather": "node tests/weather-mechanics.cjs && node tests/weather-browser.cjs",
+    "test:mnm-preview": "node tests/mnm-preview-browser.cjs",
+    "test:champions": "node tests/champions-codes.cjs && node tests/champions-stats.cjs && node tests/champions-code-browser.cjs",
+    "test:champions-bh": "node tests/champions-bh.cjs && node tests/champions-bh-browser.cjs",
+    "test:stabmons-filters": "node tests/stabmons-filter-browser.cjs",
+    "test:champions-performance": "node tests/champions-performance-browser.cjs",
+    "update:simulator": "node tools/update-simulator.cjs",
+    "test:simulator-update": "node --check showdown-teambuilder.user.js && node tests/simulator-update.cjs && node tests/champions-codes.cjs && node tests/champions-stats.cjs && node tests/new-oms.cjs --quick && node tests/sandbox-om-edits.cjs && node tests/weather-mechanics.cjs && node tests/charge-moves.cjs",
+    "test:simulator-updater": "node tests/simulator-updater-browser.cjs"
+  },
+  "devDependencies": {
+    "@smogon/calc": "0.12.0",
+    "esbuild": "0.25.12",
+    "linkedom": "0.18.15",
+    "playwright": "1.65.1",
+    "ts-chacha20": "1.2.0"
+  }
+}

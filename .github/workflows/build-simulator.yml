@@ -1,0 +1,58 @@
+name: Build downloadable simulator
+on:
+  schedule:
+    - cron: '17 11 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-simulator.yml'
+      - 'tools/**'
+      - 'src/simulator-bridge.js'
+      - 'tests/**'
+      - 'package*.json'
+permissions:
+  contents: write
+concurrency:
+  group: simulator-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: simulator-channel
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Build exact upstream source
+        run: npm run update:simulator -- --force
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Test candidate
+        run: npm run test:simulator-update
+      - name: Publish verified download without updating installed userscripts
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add simulator/engine.gz
+          if ! git diff --cached --quiet; then
+            git commit -m 'Build downloadable simulator'
+          fi
+          asset_ref=$(git log -1 --format=%H -- simulator/engine.gz)
+          node tools/finalize-simulator-manifest.cjs "$asset_ref"
+          git add simulator-manifest.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Publish verified simulator manifest'
+          fi
+          git push origin "HEAD:simulator-channel"
