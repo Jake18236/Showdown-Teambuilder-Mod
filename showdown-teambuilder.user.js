@@ -16702,6 +16702,7 @@ if(typeof module!=='undefined'&&module.exports)module.exports=createQolCalcDescr
         const timer=setInterval(()=>{
             if(!document.querySelector('.qol-calc-om-controls')||!window.calc?.calculate){if(++attempts>120)clearInterval(timer);return;}
             clearInterval(timer);
+            installSimulatorUpdateButton();
             qolCalcKeepField();
             const style=document.createElement('style');style.textContent=`
 @media(max-width:800px){.credits{padding-top:4px;padding-bottom:8px;}}
