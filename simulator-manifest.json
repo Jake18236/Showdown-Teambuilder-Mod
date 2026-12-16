@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "hostApi": 1,
-  "commit": "a458f9d8c3b5782eb1053bd1a6b317f3163ea5a1",
+  "commit": "6b6a5c7b17d1d401c508083951078cb94c6a60ee",
   "bridgeSha256": "342c845effb32b2a34bd51ba93c0a7cae9737ab33c08e555763d7d585eb73383",
-  "inputSha256": "4cc276e43a18f6dd4c66e6dac730e951cb9eef6b32712bd97b189f29126bfb12",
-  "sourceSha256": "63b05db687b4348216f1963a25031a8bb61a87816124c4e6a21ee9161f72b355",
-  "gzipSha256": "6fc5523c86747f1a78c9d8aa3faf090c46b7a3e6f170028154b8a91f34a3d6f9",
-  "gzipBytes": 5109644,
-  "url": "https://raw.githubusercontent.com/Jake18236/Showdown-Teambuilder-Mod/410313d08735098def8895272fbef9b72dcf2a62/simulator/engine.gz"
+  "inputSha256": "690a106aca5a130882ede32cdeb7b00f46405ab9aa5360f6b246ac57ee58ee14",
+  "sourceSha256": "8e84a346de65b26b6fab4da802a9635166847b97ed5cbf3c56854b294d49d999",
+  "gzipSha256": "baa302bbb57bb6d80be7659a2719c79af971e2311df0c715dc4a5b8810fd1647",
+  "gzipBytes": 5109805,
+  "url": "https://raw.githubusercontent.com/Jake18236/Showdown-Teambuilder-Mod/86deec7bbcbcb98efbd0249846b9768e84d7395b/simulator/engine.gz"
 }
