@@ -2,7 +2,7 @@
 // @name         Pokémon Showdown Teambuilder QOL
 // @author       jl
 // @namespace    https://github.com/Jake18236/showdown-teambuilder-mod
-// @version      22.15.88
+// @version      22.15.90
 // @description  Adds Teambuilder and damage calculator support for some OMs
 // @match        https://play.pokemonshowdown.com/*
 // @match        https://smogtours.psim.us/*
@@ -17110,6 +17110,14 @@ if(typeof module!=='undefined'&&module.exports)module.exports=createQolCalcDescr
     const qolCalcChampions=()=>calcOmGenNumber()===9&&document.getElementById('qol-calc-champions')?.checked===true;
     const qolEvToSp = value => Math.min(32, Math.max(0, Math.floor((Math.floor(Number(value || 0) / 4) + 1) / 2)));
     const qolSpToEv = value => value > 0 ? Math.min(252, 8 * value - 4) : 0;
+    // Champions SPs add directly to the base stat. Level and IVs do not
+    // enter this formula; EV conversion is only for switching calculator modes.
+    function qolChampionsCalcStat(stat, base, points, nature) {
+        if(stat==='hp')return base===1?1:base+points+75;
+        const raw=base+points+20;
+        const n=window.calc.Generations.get(9).natures.get(toID(nature));
+        return natureStatValue(raw,n?.plus===n?.minus?1:n?.plus===stat?1.1:n?.minus===stat?0.9:1,calcOmHas('overflowstatmod'));
+    }
     function qolCalcSyncSp() {
         const active=qolCalcChampions();
         if(calcOmGenNumber()===0){for(const sp of document.querySelectorAll('.qol-calc-sps'))if(!sp.hidden)sp.hidden=true;return;}
@@ -17148,7 +17156,7 @@ if(typeof module!=='undefined'&&module.exports)module.exports=createQolCalcDescr
             const wrapped=function(panel,legacy,...args){
                 if(!qolCalcChampions())return original.call(this,panel,legacy,...args);
                 qolCalcSyncSp();const row=panel.find('.'+legacy);
-                const value=window.calc.calcStat(9,window.legacyStatToStat(legacy),Number(row.find('.base').val()),31,qolSpToEv(Number(row.find('.qol-calc-sps').val())||0),Number(panel.find('.level').val())||100,panel.find('.nature').val());
+                const value=qolChampionsCalcStat(window.legacyStatToStat(legacy),Number(row.find('.base').val()),Number(row.find('.qol-calc-sps').val())||0,panel.find('.nature').val());
                 row.find('.total').text(value);return value;
             };wrapped.__qolSp=true;window.calcStat=wrapped;
         }
@@ -17161,7 +17169,7 @@ if(typeof module!=='undefined'&&module.exports)module.exports=createQolCalcDescr
                 for(const [legacy,key]of Object.entries({hp:'hp',at:'atk',df:'def',sa:'spa',sd:'spd',sp:'spe'})){
                     const row=form?.find('.'+legacy),points=row?(Number(row.find('.qol-calc-sps').val())||0):qolEvToSp(p.evs[key]);
                     p.evs[key]=points;p.ivs[key]=31;
-                    const stat=window.calc.calcStat(9,key,row?Number(row.find('.base').val()):p.species.baseStats[key],31,qolSpToEv(points),p.level,p.nature);
+                    const stat=qolChampionsCalcStat(key,row?Number(row.find('.base').val()):p.species.baseStats[key],points,p.nature);
                     p.rawStats[key]=stat;
                     const stage=p.boosts?.[key]||0;p.stats[key]=Math.floor(stat*(stage>=0?2+stage:2)/(stage>=0?2:2-stage));
                 }
